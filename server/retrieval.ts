@@ -77,14 +77,9 @@ const CONTRARY_TERMS = [
   'contradicts',
   'conflict',
   'inconsistent',
-  'missing',
-  'omitted',
-  'unverified',
-  'draft',
   'pending approval',
-  'warning',
   'exception',
-  'unclear',
+  'addendum',
 ];
 
 function tokenize(text: string): string[] {
@@ -93,6 +88,11 @@ function tokenize(text: string): string[] {
     .replace(/[^a-z0-9\u0900-\u097F\s₹€£$%°.-]/g, ' ')
     .split(/\s+/)
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+}
+
+function extractCodes(text: string): string[] {
+  const matches = text.match(/\b[A-Za-z]{1,6}[-_/]?\d{1,5}[A-Za-z]?\b/g) || [];
+  return Array.from(new Set(matches.map((m) => m.toLowerCase())));
 }
 
 export function cosineSimilarity(a: number[] | null, b: number[] | null): number {
@@ -128,18 +128,19 @@ export function resolveFollowUpQuery(
 }
 
 export function isBroadSummaryQuery(question: string): boolean {
-  return /\b(summari[sz]e|overview|all documents|everything|timeline|chronology|full review|compare|contradictions|conflicts|action items|brief me|key takeaways)\b/i.test(
+  return /\b(summari[sz]e|overview|all documents|everything|timeline|chronology|full review|compare|comparison|difference|differences|contradictions|conflicts|action items|brief me|key takeaways)\b/i.test(
     question
   );
 }
 
 /**
- * Documented hybrid retrieval using:
- * 1) Strict pre-filtering BEFORE scoring (workspace, selected sources, category, region, dates)
- * 2) Semantic cosine similarity (pgvector / gemini-embedding-2) + BM25-weighted keyword score
- * 3) Reciprocal Rank Fusion (RRF, k=60) blended with contrary/exception signal
- * 4) Adjacent chunk expansion (prev/next chunk in same source version) so context isn't severed
- * 5) Honest weak-evidence detection (never fakes certainty when matches are poor)
+ * Hybrid RAG retrieval v2:
+ * 1) Strict tenant & scope pre-filtering BEFORE scoring (workspace, selected sources, category, region, dates)
+ * 2) Real BM25 term-frequency saturation & document-length normalization + exact phrase & identifier code boost
+ * 3) Semantic cosine similarity (gemini-embedding-2, 768d)
+ * 4) Reciprocal Rank Fusion (RRF, k=60) + source-diversity rerank for comparison/overview queries
+ * 5) Bidirectional adjacent-chunk context expansion (prev & next chunk in same source version)
+ * 6) Honest weak-evidence & confidence reporting (never fakes certainty when matches are poor)
  */
 export function retrieveHybridEvidence(params: {
   chunks: IndexedChunk[];
@@ -151,6 +152,7 @@ export function retrieveHybridEvidence(params: {
   results: ScoredChunk[];
   zeroKeywordMatches: boolean;
   weakEvidence: boolean;
+  confidenceLevel: 'high' | 'moderate' | 'low';
   contraryCount: number;
   broadCoverage: boolean;
   rankingMethod: string;
@@ -158,6 +160,10 @@ export function retrieveHybridEvidence(params: {
   const topK = Math.min(Math.max(params.filter.topK ?? 12, 4), 24);
   const resolvedQuery = resolveFollowUpQuery(params.query, params.history);
   const queryTokens = tokenize(resolvedQuery);
+  const uniqueQueryTokens = Array.from(new Set(queryTokens));
+  const queryCodes = extractCodes(params.query);
+  const normalizedPhrase =
+    queryTokens.length >= 2 ? queryTokens.slice(0, 5).join(' ') : '';
   const broad = isBroadSummaryQuery(params.query);
 
   // 1. Strict tenant & scope pre-filtering BEFORE scoring
@@ -185,48 +191,83 @@ export function retrieveHybridEvidence(params: {
       results: [],
       zeroKeywordMatches: true,
       weakEvidence: true,
+      confidenceLevel: 'low',
       contraryCount: 0,
       broadCoverage: broad,
-      rankingMethod: 'hybrid-rrf-v1',
+      rankingMethod: 'hybrid-bm25-rrf-v2',
     };
   }
 
-  // 2. Term frequency / IDF-style keyword score + semantic cosine score
+  // 2. Prepare BM25 corpus statistics
   const docCount = filtered.length;
+  const docTokenArrays = filtered.map((ch) =>
+    tokenize(`${ch.sourceTitle} ${ch.sectionRef} ${ch.cleanedExcerpt}`)
+  );
+  const avgDocLen =
+    docTokenArrays.reduce((sum, toks) => sum + toks.length, 0) / Math.max(docCount, 1) || 1;
   const df = new Map<string, number>();
-  for (const tk of queryTokens) {
+  for (const tk of uniqueQueryTokens) {
     let seen = 0;
-    for (const ch of filtered) {
-      const hay = `${ch.sourceTitle} ${ch.sectionRef} ${ch.cleanedExcerpt}`.toLowerCase();
+    for (let i = 0; i < filtered.length; i++) {
+      const hay = `${filtered[i].sourceTitle} ${filtered[i].sectionRef} ${filtered[i].cleanedExcerpt}`.toLowerCase();
       if (hay.includes(tk)) seen += 1;
     }
     df.set(tk, seen);
   }
 
+  const k1 = 1.2;
+  const b = 0.75;
   let totalKeywordHits = 0;
-  const hasAnyEmbeddings = Boolean(params.queryEmbedding && filtered.some((c) => Array.isArray(c.embedding) && c.embedding.length > 0));
+  const hasAnyEmbeddings = Boolean(
+    params.queryEmbedding &&
+      filtered.some((c) => Array.isArray(c.embedding) && c.embedding.length > 0)
+  );
 
-  const scored: ScoredChunk[] = filtered.map((chunk) => {
-    const haystack = `${chunk.sourceTitle} ${chunk.sectionRef} ${chunk.cleanedExcerpt}`.toLowerCase();
-    let weightedHits = 0;
-    let maxPossible = 0;
+  const scored: ScoredChunk[] = filtered.map((chunk, idx) => {
+    const titleSection = `${chunk.sourceTitle} ${chunk.sectionRef}`.toLowerCase();
+    const haystack = `${titleSection} ${chunk.cleanedExcerpt.toLowerCase()}`;
+    const docLen = Math.max(docTokenArrays[idx].length, 1);
+
+    let bm25Raw = 0;
+    let bm25Max = 0;
     let rawHits = 0;
-    for (const tk of queryTokens) {
-      const idf = Math.log(1 + (docCount - (df.get(tk) || 0) + 0.5) / ((df.get(tk) || 0) + 0.5));
-      maxPossible += idf;
-      if (haystack.includes(tk)) {
+    for (const tk of uniqueQueryTokens) {
+      const docFreq = df.get(tk) || 0;
+      const idf = Math.log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5));
+      bm25Max += idf * 1.45;
+      // Count occurrences in chunk (cap to avoid spammy repetition skewing rank)
+      let tf = 0;
+      for (const dt of docTokenArrays[idx]) {
+        if (dt === tk || dt.includes(tk)) tf += 1;
+        if (tf >= 6) break;
+      }
+      if (tf === 0 && haystack.includes(tk)) tf = 1;
+      if (tf > 0) {
         rawHits += 1;
-        // Boost title/section matches slightly
-        const titleBoost = `${chunk.sourceTitle} ${chunk.sectionRef}`.toLowerCase().includes(tk) ? 1.25 : 1.0;
-        weightedHits += idf * titleBoost;
+        const denom = tf + k1 * (1 - b + b * (docLen / avgDocLen));
+        const titleBoost = titleSection.includes(tk) ? 1.25 : 1.0;
+        bm25Raw += idf * ((tf * (k1 + 1)) / denom) * titleBoost;
       }
     }
+
+    // Exact phrase & identifier code bonuses
+    let bonus = 0;
+    if (normalizedPhrase && haystack.includes(normalizedPhrase)) bonus += 0.14;
+    for (const code of queryCodes) {
+      if (code.length >= 2 && haystack.includes(code)) {
+        bonus += 0.18;
+        rawHits += 1;
+      }
+    }
+
     if (rawHits > 0) totalKeywordHits += 1;
 
-    const keywordScore = maxPossible > 0 ? Math.min(1, weightedHits / maxPossible) : 0;
+    const keywordScore = Math.min(1, (bm25Max > 0 ? bm25Raw / bm25Max : 0) + bonus);
     const semanticScore = cosineSimilarity(params.queryEmbedding, chunk.embedding);
     const isContraryCandidate =
-      CONTRARY_TERMS.some((term) => haystack.includes(term)) || chunk.hasException || chunk.hasNegation;
+      CONTRARY_TERMS.some((term) => haystack.includes(term)) ||
+      chunk.hasException ||
+      chunk.hasNegation;
 
     return {
       chunk,
@@ -250,28 +291,47 @@ export function retrieveHybridEvidence(params: {
     const sRank = semRankMap.get(s.chunk.id) || scored.length;
     const rrf = hasAnyEmbeddings ? 1 / (60 + kRank) + 1 / (60 + sRank) : 1 / (60 + kRank);
     s.rrfScore = Number((rrf * 30).toFixed(4));
-    s.combinedScore = hasAnyEmbeddings && s.chunk.embedding
-      ? 0.50 * s.semanticScore + 0.36 * s.keywordScore + 0.10 * s.rrfScore + (s.isContraryCandidate ? 0.04 : 0)
-      : 0.78 * s.keywordScore + 0.16 * s.rrfScore + (s.isContraryCandidate ? 0.06 : 0);
+    s.combinedScore =
+      hasAnyEmbeddings && s.chunk.embedding
+        ? 0.48 * s.semanticScore +
+          0.36 * s.keywordScore +
+          0.12 * s.rrfScore +
+          (s.isContraryCandidate ? 0.04 : 0)
+        : 0.78 * s.keywordScore +
+          0.18 * s.rrfScore +
+          (s.isContraryCandidate ? 0.04 : 0);
   }
 
   let picked: ScoredChunk[];
   if (broad) {
+    // Source-diversity rerank: ensure every authorized source gets balanced representation
     const bySource = new Map<string, ScoredChunk[]>();
     for (const s of scored) {
       const list = bySource.get(s.chunk.sourceId) || [];
       list.push(s);
       bySource.set(s.chunk.sourceId, list);
     }
+    const perSourceCap = Math.max(2, Math.floor(Math.max(topK, 14) / Math.max(bySource.size, 1)));
     const balanced: ScoredChunk[] = [];
     for (const list of bySource.values()) {
-      list.sort((a, b) => b.combinedScore - a.combinedScore || a.chunk.pageNumber - b.chunk.pageNumber);
-      balanced.push(...list.slice(0, Math.max(2, Math.floor(topK / Math.max(bySource.size, 1)))));
+      list.sort(
+        (a, b) =>
+          b.combinedScore - a.combinedScore || a.chunk.pageNumber - b.chunk.pageNumber
+      );
+      balanced.push(...list.slice(0, perSourceCap));
     }
-    balanced.sort((a, b) => a.chunk.sourceTitle.localeCompare(b.chunk.sourceTitle) || a.chunk.pageNumber - b.chunk.pageNumber);
+    balanced.sort(
+      (a, b) =>
+        b.combinedScore - a.combinedScore ||
+        a.chunk.sourceTitle.localeCompare(b.chunk.sourceTitle) ||
+        a.chunk.pageNumber - b.chunk.pageNumber
+    );
     picked = balanced.slice(0, Math.max(topK, 14));
   } else {
-    scored.sort((a, b) => b.combinedScore - a.combinedScore || a.chunk.pageNumber - b.chunk.pageNumber);
+    scored.sort(
+      (a, b) =>
+        b.combinedScore - a.combinedScore || a.chunk.pageNumber - b.chunk.pageNumber
+    );
     picked = scored.slice(0, topK);
 
     // If zero keyword matches and no embeddings, still offer leading excerpts so LLM can explain gap honestly
@@ -289,46 +349,55 @@ export function retrieveHybridEvidence(params: {
     }
   }
 
-  // 4. Optional adjacent-chunk context expansion (prev/next chunk in same source version)
-  if (params.filter.includeAdjacent !== false && picked.length > 0 && picked.length < 20) {
+  // 4. Bidirectional adjacent-chunk context expansion (prev & next chunk in same source version)
+  if (params.filter.includeAdjacent !== false && picked.length > 0 && picked.length < 22) {
     const pickedIds = new Set(picked.map((p) => p.chunk.id));
     const topSeeds = picked.slice(0, 3);
     const extras: ScoredChunk[] = [];
     for (const seed of topSeeds) {
-      const neighbor = filtered.find(
-        (ch) =>
-          ch.sourceId === seed.chunk.sourceId &&
-          ch.versionNumber === seed.chunk.versionNumber &&
-          ch.chunkIndex === seed.chunk.chunkIndex + 1 &&
-          !pickedIds.has(ch.id)
-      );
-      if (neighbor) {
-        pickedIds.add(neighbor.id);
-        extras.push({
-          chunk: neighbor,
-          semanticScore: seed.semanticScore * 0.7,
-          keywordScore: 0,
-          rrfScore: 0,
-          combinedScore: seed.combinedScore * 0.7,
-          isContraryCandidate: neighbor.hasException || neighbor.hasNegation,
-          isAdjacentContext: true,
-        });
+      for (const delta of [-1, 1]) {
+        const neighbor = filtered.find(
+          (ch) =>
+            ch.sourceId === seed.chunk.sourceId &&
+            ch.versionNumber === seed.chunk.versionNumber &&
+            ch.chunkIndex === seed.chunk.chunkIndex + delta &&
+            !pickedIds.has(ch.id)
+        );
+        if (neighbor) {
+          pickedIds.add(neighbor.id);
+          extras.push({
+            chunk: neighbor,
+            semanticScore: seed.semanticScore * 0.72,
+            keywordScore: 0,
+            rrfScore: 0,
+            combinedScore: seed.combinedScore * 0.72,
+            isContraryCandidate: neighbor.hasException || neighbor.hasNegation,
+            isAdjacentContext: true,
+          });
+        }
       }
     }
     picked = [...picked, ...extras].slice(0, Math.min(24, topK + 4));
   }
 
   const maxSem = Math.max(0, ...picked.map((p) => p.semanticScore));
+  const maxKw = Math.max(0, ...picked.map((p) => p.keywordScore));
   const weakEvidence =
-    totalKeywordHits === 0 && (!hasAnyEmbeddings || maxSem < 0.35);
+    (totalKeywordHits === 0 || maxKw < 0.16) && (!hasAnyEmbeddings || maxSem < 0.35);
+  const confidenceLevel: 'high' | 'moderate' | 'low' = weakEvidence
+    ? 'low'
+    : (hasAnyEmbeddings && maxSem >= 0.62) || maxKw >= 0.55
+    ? 'high'
+    : 'moderate';
 
   return {
     results: picked,
     zeroKeywordMatches: totalKeywordHits === 0,
     weakEvidence,
+    confidenceLevel,
     contraryCount: picked.filter((r) => r.isContraryCandidate).length,
     broadCoverage: broad,
-    rankingMethod: hasAnyEmbeddings ? 'hybrid-rrf-v1 (vector+keyword)' : 'keyword-idf-rrf-v1',
+    rankingMethod: hasAnyEmbeddings ? 'hybrid-bm25-rrf-v2 (vector+bm25)' : 'keyword-bm25-rrf-v2',
   };
 }
 

@@ -1,15 +1,18 @@
 import React, { useState } from 'react';
-import { BookmarkPlus, Download, FileText, Globe, Play, PlugZap, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { BookmarkPlus, Download, FileText, GitCompare, Globe, Play, PlugZap, Plus, Sparkles, Trash2 } from 'lucide-react';
 import type {
+  ByokCredentialStatus,
   CitationItem,
   OccupationDomain,
   ReportRecord,
   SavedAnswer,
   SavedPrompt,
+  SourceRecord,
   WebsiteSource,
   WorkspaceTemplate,
 } from '../../shared/types.ts';
 import { apiRequest } from '../lib/api.ts';
+import { DocumentCompareTool } from './DocumentCompareTool.tsx';
 import { IntegrationsView } from './IntegrationsView.tsx';
 import { WebsiteSourcesView } from './WebsiteSourcesView.tsx';
 
@@ -21,12 +24,15 @@ interface ReportsAndToolsViewProps {
   reports: ReportRecord[];
   savedAnswers: SavedAnswer[];
   websites: WebsiteSource[];
+  sources?: SourceRecord[];
+  byokStatus?: ByokCredentialStatus | null;
   canEdit: boolean;
   onRunTemplateInChat: (prompt: string) => void;
   onRefresh: () => void;
+  onOpenSettings?: () => void;
 }
 
-type ToolTab = 'workflows' | 'websites' | 'integrations';
+type ToolTab = 'workflows' | 'compare' | 'websites' | 'integrations';
 
 export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
   workspaceId,
@@ -36,9 +42,12 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
   reports,
   savedAnswers,
   websites,
+  sources = [],
+  byokStatus,
   canEdit,
   onRunTemplateInChat,
   onRefresh,
+  onOpenSettings,
 }) => {
   const [toolTab, setToolTab] = useState<ToolTab>('workflows');
   const [title, setTitle] = useState('Workspace Knowledge Brief');
@@ -107,38 +116,74 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
 
   const handleAddTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiRequest('/api/templates', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: tplTitle,
-        description: tplDesc,
-        promptTemplate: tplPrompt,
-        category: 'custom',
-        occupations: [occupation],
-      }),
-    });
-    setTplTitle('');
-    setTplDesc('');
-    setTplPrompt('');
-    setShowNewTpl(false);
-    onRefresh();
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest('/api/templates', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: tplTitle,
+          description: tplDesc,
+          promptTemplate: tplPrompt,
+          category: 'custom',
+          occupations: [occupation],
+        }),
+      });
+      setTplTitle('');
+      setTplDesc('');
+      setTplPrompt('');
+      setShowNewTpl(false);
+      setNotice('Custom template saved.');
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save custom template.');
+    }
   };
 
   const handleAddSavedPrompt = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiRequest(`/api/workspaces/${workspaceId}/saved-prompts`, {
-      method: 'POST',
-      body: JSON.stringify({
-        title: spTitle,
-        prompt: spPrompt,
-        occupation,
-        sharedWithWorkspace: spShared,
-      }),
-    });
-    setSpTitle('');
-    setSpPrompt('');
-    setShowNewPrompt(false);
-    onRefresh();
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/saved-prompts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: spTitle,
+          prompt: spPrompt,
+          occupation,
+          sharedWithWorkspace: spShared,
+        }),
+      });
+      setSpTitle('');
+      setSpPrompt('');
+      setShowNewPrompt(false);
+      setNotice('Saved prompt added to workspace.');
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save prompt.');
+    }
+  };
+
+  const handleDeleteSavedPrompt = async (id: string, promptTitle: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/saved-prompts/${id}`, { method: 'DELETE' });
+      setNotice(`Removed prompt "${promptTitle}".`);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove saved prompt.');
+    }
+  };
+
+  const handleDeleteTemplate = async (id: string, templateTitle: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/templates/${id}`, { method: 'DELETE' });
+      setNotice(`Removed template "${templateTitle}".`);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove template.');
+    }
   };
 
   return (
@@ -152,9 +197,10 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
             Run reusable templates, save prompts, import public websites, inspect connected services, and export cited drafts.
           </p>
         </div>
-        <div className="inline-flex items-center gap-1 glass-sub rounded-full p-1">
+        <div className="inline-flex flex-wrap items-center gap-1 glass-sub rounded-full p-1">
           {([
             ['workflows', 'Templates & Exports', Sparkles],
+            ['compare', 'Compare Docs', GitCompare],
             ['websites', 'Web Sources', Globe],
             ['integrations', 'Integrations', PlugZap],
           ] as const).map(([id, label, Icon]) => (
@@ -173,7 +219,14 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
         </div>
       </div>
 
-      {toolTab === 'websites' ? (
+      {toolTab === 'compare' ? (
+        <DocumentCompareTool
+          workspaceId={workspaceId}
+          sources={sources}
+          byokStatus={byokStatus}
+          onOpenSettings={onOpenSettings}
+        />
+      ) : toolTab === 'websites' ? (
         <WebsiteSourcesView workspaceId={workspaceId} websites={websites} canEdit={canEdit} onRefresh={onRefresh} />
       ) : toolTab === 'integrations' ? (
         <IntegrationsView embedded />
@@ -197,6 +250,17 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
               Custom Template
             </button>
           </div>
+
+          {error && (
+            <div role="alert" className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 px-4 py-3 text-[13px] text-[#991B1B] dark:text-[#FECACA]">
+              {error}
+            </div>
+          )}
+          {notice && (
+            <div role="status" className="rounded-2xl border border-[#85DDD5] bg-[#F0FDFA]/90 dark:bg-[#0C2625]/85 px-4 py-3 text-[13px] text-[#0F766E] dark:text-[#85DDD5]">
+              {notice}
+            </div>
+          )}
 
           {showNewPrompt && (
             <form onSubmit={handleAddSavedPrompt} className="glass-panel rounded-[24px] p-5 space-y-3">
@@ -283,10 +347,7 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          await apiRequest(`/api/workspaces/${workspaceId}/saved-prompts/${sp.id}`, { method: 'DELETE' });
-                          onRefresh();
-                        }}
+                        onClick={() => handleDeleteSavedPrompt(sp.id, sp.title)}
                         aria-label={`Delete ${sp.title}`}
                         className="p-1.5 rounded-full text-[#DC2626] dark:text-[#F87171] hover:bg-white/60 dark:hover:bg-white/10 cursor-pointer"
                       >
@@ -308,10 +369,7 @@ export const ReportsAndToolsView: React.FC<ReportsAndToolsViewProps> = ({
                     {!tpl.isSystem && (
                       <button
                         type="button"
-                        onClick={async () => {
-                          await apiRequest(`/api/templates/${tpl.id}`, { method: 'DELETE' });
-                          onRefresh();
-                        }}
+                        onClick={() => handleDeleteTemplate(tpl.id, tpl.title)}
                         aria-label={`Delete ${tpl.title}`}
                         className="text-[#DC2626] dark:text-[#F87171] hover:opacity-75 cursor-pointer"
                       >

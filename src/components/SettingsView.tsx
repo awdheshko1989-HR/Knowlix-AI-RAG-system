@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   AuditEventRecord,
+  ByokCredentialStatus,
   LanguageCode,
   OccupationDomain,
   SystemCapabilities,
@@ -36,6 +37,7 @@ interface SettingsViewProps {
   onUpdated: (user: UserPublic, settings: UserSettings) => void;
   onWorkspaceUpdated: (workspace: WorkspaceRecord) => void;
   onAccountDeleted: () => void;
+  onByokStatusChanged?: (status: ByokCredentialStatus) => void;
 }
 
 const LOCALE_OPTIONS = [
@@ -73,6 +75,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdated,
   onWorkspaceUpdated,
   onAccountDeleted,
+  onByokStatusChanged,
 }) => {
   const [fullName, setFullName] = useState(user.fullName);
   const [occupation, setOccupation] = useState<OccupationDomain>(user.occupation);
@@ -335,6 +338,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           setSelectedModel(nextModel);
           onUpdated(user, { ...settings, selectedModel: nextModel });
         }}
+        onStatusChanged={onByokStatusChanged}
       />
 
       {/* Storage Status */}

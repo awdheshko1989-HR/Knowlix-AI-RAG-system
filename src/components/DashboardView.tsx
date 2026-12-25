@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   BookOpen,
   Check,
   FolderOpen,
+  KeyRound,
   Layers,
   MessageSquarePlus,
   Send,
@@ -11,6 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type {
+  ByokCredentialStatus,
   CollectionRecord,
   DashboardSummary,
   LanguageCode,
@@ -19,6 +22,7 @@ import type {
   WorkspaceRecord,
   WorkspaceTemplate,
 } from '../../shared/types.ts';
+import { deriveAiEngineStatus } from '../../shared/aiStatus.ts';
 import { occupationLabel } from '../lib/api.ts';
 import { AiOrb } from './AiOrb.tsx';
 
@@ -30,6 +34,8 @@ interface DashboardViewProps {
   templates: WorkspaceTemplate[];
   settings: UserSettings;
   capabilities: SystemCapabilities | null;
+  byokStatus?: ByokCredentialStatus | null;
+  loading?: boolean;
   onQuickAsk: (prompt: string) => void;
   onNewChat: () => void;
   onOpenKnowledge: () => void;
@@ -37,6 +43,7 @@ interface DashboardViewProps {
   onOpenProjects: () => void;
   onOpenTools: () => void;
   onOpenUsage: () => void;
+  onOpenSettings?: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectThread: (threadId: string) => void;
   onInspectSource: (sourceId: string) => void;
@@ -56,7 +63,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   summary,
   templates,
   settings,
-  capabilities,
+  capabilities: _capabilities,
+  byokStatus,
+  loading = false,
   onQuickAsk,
   onNewChat,
   onOpenKnowledge,
@@ -64,6 +73,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenProjects,
   onOpenTools,
   onOpenUsage,
+  onOpenSettings,
   onSelectWorkspace,
   onSelectThread,
   onInspectSource,
@@ -81,6 +91,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const recommendedTemplates = templates
     .filter((t) => t.occupations.includes(workspace.occupation) || t.occupations.includes('general'))
     .slice(0, 3);
+
+  const readySources = summary?.readySources ?? 0;
+  const totalSources = summary?.totalSources ?? 0;
+  const embeddedChunks = summary?.embeddedChunks ?? 0;
+  const totalChunks = summary?.totalChunks ?? 0;
+  const engineStatus = deriveAiEngineStatus(byokStatus, summary);
+  const embedPct = engineStatus.embeddingPct;
+  const byokConnected = byokStatus?.status === 'connected';
+
+  const showSetupChecklist =
+    !loading &&
+    Boolean(summary) &&
+    engineStatus.key !== 'indexing_in_progress' &&
+    (!byokConnected || (readySources > 0 && embeddedChunks < totalChunks));
 
   return (
     <div className="flex-1 overflow-y-auto pane-scroll p-4 sm:p-6 lg:p-8 max-w-[1320px] w-full mx-auto space-y-6">
@@ -222,6 +246,52 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
+      {/* Conditional Setup Checklist — appears only when BYOK or vector indexing is incomplete */}
+      {showSetupChecklist && (
+        <section
+          aria-label="Workspace setup checklist"
+          className="glass-panel rounded-[24px] border border-[#FCD34D]/80 bg-[#FFFBEB]/75 dark:bg-[#271C08]/55 px-5 py-4 flex flex-wrap items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <span className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]">
+              <KeyRound className="h-4.5 w-4.5" />
+            </span>
+            <div className="space-y-0.5 min-w-0">
+              <h2 className="font-display text-[15px] font-bold text-[#26334A] dark:text-[#F4F6FF]">
+                Finish activating semantic AI search
+              </h2>
+              <p className="text-[12.5px] text-[#52607A] dark:text-[#C5CCF0] max-w-2xl">
+                {!byokConnected
+                  ? 'Connect your personal Google Gemini API key to unlock AI-grounded chat, summaries, and semantic vector indexing.'
+                  : `${totalChunks - embeddedChunks} of ${totalChunks} indexed passages still need semantic vectors for hybrid BM25 + vector retrieval.`}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!byokConnected && onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="btn-electric inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12.5px] font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                Connect Gemini Key
+              </button>
+            )}
+            {readySources > 0 && embeddedChunks < totalChunks && (
+              <button
+                type="button"
+                onClick={onOpenKnowledge}
+                className="glass-strong inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12.5px] font-semibold text-[#26334A] dark:text-[#EEF2FF] cursor-pointer whitespace-nowrap"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#536DFE] dark:text-[#85DDD5]" />
+                Generate Vectors
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Second Bento Row: Projects, Language Radio Selector, Subscription & Usage */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-5">
         {/* My Projects Card */}
@@ -321,24 +391,109 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
             </div>
 
-            <div className="mt-4 space-y-2.5 text-[13px]">
-              {[
-                { label: 'Ready sources indexed', value: `${summary?.readySources ?? 0} / ${summary?.totalSources ?? 0}` },
-                { label: 'Semantic vectors ready', value: `${summary?.embeddedChunks ?? 0} / ${summary?.totalChunks ?? 0}` },
-                { label: 'Saved answers & reports', value: `${summary?.savedAnswers ?? 0} saved · ${summary?.reportsGenerated ?? 0} exported` },
-                { label: 'AI engine status', value: capabilities?.geminiConfigured ? 'Gemini Connected' : 'Local Search Active' },
-              ].map((row) => (
-                <div key={row.label} className="flex items-center justify-between gap-2">
-                  <span className="text-[#46556F] dark:text-[#BAC5E2]">{row.label}</span>
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[#26334A] dark:text-[#F4F6FF] tabular-nums">
-                    {row.value}
-                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#22C55E] text-white">
-                      <Check className="h-2.5 w-2.5" />
+            {loading && !summary ? (
+              <div className="mt-4 space-y-3" aria-busy="true" aria-label="Loading workspace metrics">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="h-5 rounded-full bg-white/55 dark:bg-white/10 animate-pulse" />
+                ))}
+              </div>
+            ) : (
+              <div className="mt-4 space-y-2.5 text-[13px]">
+                {([
+                  {
+                    label: 'Ready sources indexed',
+                    value: `${readySources} / ${totalSources}`,
+                    tone: totalSources > 0 && readySources === totalSources ? 'ok' : totalSources === 0 ? 'neutral' : 'warn',
+                  },
+                  {
+                    label: 'Semantic vectors ready',
+                    value: `${embeddedChunks} / ${totalChunks} (${embedPct}%)`,
+                    tone:
+                      totalChunks > 0 && embeddedChunks === totalChunks
+                        ? 'ok'
+                        : totalChunks > 0
+                        ? 'warn'
+                        : 'neutral',
+                  },
+                  {
+                    label: 'Saved answers & reports',
+                    value: `${summary?.savedAnswers ?? 0} saved · ${summary?.reportsGenerated ?? 0} exported`,
+                    tone: 'neutral',
+                  },
+                  {
+                    label: 'AI engine status',
+                    value: engineStatus.label,
+                    tone: engineStatus.tone,
+                  },
+                ] as const).map((row) => (
+                  <div key={row.label} className="flex items-center justify-between gap-2">
+                    <span className="text-[#46556F] dark:text-[#BAC5E2]">{row.label}</span>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[#26334A] dark:text-[#F4F6FF] tabular-nums">
+                      {row.value}
+                      {row.tone === 'ok' ? (
+                        <span
+                          title="Verified ready"
+                          className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#16A34A] text-white"
+                        >
+                          <Check className="h-2.5 w-2.5" />
+                        </span>
+                      ) : row.tone === 'error' ? (
+                        <span
+                          title="Error — check settings"
+                          className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#DC2626] text-white"
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                        </span>
+                      ) : row.tone === 'warn' ? (
+                        <span
+                          title="Action needed or in progress"
+                          className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#F59E0B] text-white"
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                        </span>
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className="inline-flex h-2.5 w-2.5 rounded-full bg-[#94A3B8]/70 dark:bg-white/25"
+                        />
+                      )}
                     </span>
-                  </span>
-                </div>
-              ))}
-            </div>
+                  </div>
+                ))}
+
+                {engineStatus.secondaryLabel && (
+                  <p className="text-[11px] font-medium text-[#52607A] dark:text-[#A9B5D6]">
+                    {engineStatus.secondaryLabel} · {engineStatus.detail}
+                  </p>
+                )}
+
+                {totalChunks > 0 && (
+                  <div className="pt-1.5 space-y-1">
+                    <div className="h-2 w-full rounded-full bg-white/60 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          embedPct === 100
+                            ? 'bg-gradient-to-r from-[#2DD4BF] to-[#536DFE]'
+                            : embedPct > 0
+                            ? 'bg-gradient-to-r from-[#536DFE] to-[#C9B9F0]'
+                            : 'bg-[#F59E0B]/70'
+                        }`}
+                        style={{ width: `${Math.max(embedPct, embedPct === 0 ? 4 : 0)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[#64748B] dark:text-[#98A4C7]">
+                      {engineStatus.key === 'indexing_in_progress'
+                        ? engineStatus.detail
+                        : embedPct === 100
+                        ? 'All active passages have 768d semantic vectors stored.'
+                        : embedPct > 0
+                        ? `Partial vector coverage (${embedPct}%). Generate remaining vectors in Knowledge Base.`
+                        : '0 semantic vectors stored yet — keyword BM25 search is active.'}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">

@@ -24,6 +24,7 @@ interface AiProviderSettingsProps {
   selectedModel: string;
   capabilities: SystemCapabilities | null;
   onModelChanged: (model: string) => void;
+  onStatusChanged?: (status: ByokCredentialStatus) => void;
 }
 
 const DEFAULT_MODELS: ModelInfo[] = [
@@ -90,6 +91,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
   selectedModel,
   capabilities,
   onModelChanged,
+  onStatusChanged,
 }) => {
   const [credential, setCredential] = useState<ByokCredentialStatus | null>(null);
   const [models, setModels] = useState<ModelInfo[]>(DEFAULT_MODELS);
@@ -111,6 +113,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
         '/api/settings/ai-provider'
       );
       setCredential(res.credential);
+      onStatusChanged?.(res.credential);
       if (Array.isArray(res.models) && res.models.length > 0) {
         setModels(res.models);
       }
@@ -123,7 +126,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onStatusChanged]);
 
   useEffect(() => {
     loadProviderStatus();
@@ -153,6 +156,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
       setApiKeyInput('');
       setShowKey(false);
       setCredential(res.credential);
+      onStatusChanged?.(res.credential);
       setShowReplaceForm(false);
       setConfirmRemove(false);
 
@@ -192,6 +196,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
         body: JSON.stringify({ model: selectedModel }),
       });
       setCredential(res.credential);
+      onStatusChanged?.(res.credential);
       setFeedback({ ok: res.ok, message: res.message });
     } catch (err) {
       setFeedback({
@@ -230,6 +235,7 @@ export const AiProviderSettings: React.FC<AiProviderSettingsProps> = ({
         { method: 'DELETE' }
       );
       setCredential(res.credential);
+      onStatusChanged?.(res.credential);
       setConfirmRemove(false);
       setShowReplaceForm(true);
       setApiKeyInput('');

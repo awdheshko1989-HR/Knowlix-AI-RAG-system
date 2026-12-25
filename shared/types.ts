@@ -471,3 +471,39 @@ export interface ModelInfo {
   description: string;
   recommended?: boolean;
 }
+
+export interface SourceComparePair {
+  status: 'same' | 'modified' | 'only_a' | 'only_b';
+  similarity: number;
+  textA: string;
+  textB: string;
+  pageA: number | null;
+  pageB: number | null;
+  numericTokensA: string[];
+  numericTokensB: string[];
+}
+
+export interface SourceCompareResult {
+  mode: 'gemini_semantic' | 'local_diff';
+  modelUsed: string | null;
+  sourceA: { id: string; title: string; versionNumber: number; docCategory: DocCategory; pageCount: number };
+  sourceB: { id: string; title: string; versionNumber: number; docCategory: DocCategory; pageCount: number };
+  similarityPct: number;
+  stats: {
+    sameCount: number;
+    modifiedCount: number;
+    onlyACount: number;
+    onlyBCount: number;
+  };
+  sharedTerms: string[];
+  numericChanges: Array<{ context: string; valueA: string | null; valueB: string | null }>;
+  pairs: SourceComparePair[];
+  aiAnalysis: {
+    summary: string;
+    keyDifferences: string[];
+    contradictions: string[];
+    agreements: string[];
+  } | null;
+  note: string | null;
+}
+

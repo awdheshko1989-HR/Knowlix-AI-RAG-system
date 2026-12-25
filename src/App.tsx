@@ -5,6 +5,8 @@ import {
   Bookmark,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   CreditCard,
   FileDown,
@@ -17,6 +19,7 @@ import {
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
+  PanelLeftOpen,
   PanelRightOpen,
   Pencil,
   Plus,
@@ -24,12 +27,14 @@ import {
   Search,
   Send,
   Settings,
+  Sparkles,
   Sun,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
 import type {
+  ByokCredentialStatus,
   ChatMessage,
   ChatThread,
   CitationItem,
@@ -102,6 +107,8 @@ const VIEW_TITLES: Record<NavView, string> = {
 
 export default function App() {
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [byokStatus, setByokStatus] = useState<ByokCredentialStatus | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [user, setUser] = useState<UserPublic | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -110,6 +117,18 @@ export default function App() {
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
   const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('knowlix_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [collapsedTooltip, setCollapsedTooltip] = useState<{
+    label: string;
+    top: number;
+    left: number;
+  } | null>(null);
 
   // Create Workspace modal state
   const [showNewWsModal, setShowNewWsModal] = useState(false);
@@ -153,13 +172,85 @@ export default function App() {
   const [saveDialogMsg, setSaveDialogMsg] = useState<ChatMessage | null>(null);
   const [saveTitle, setSaveTitle] = useState('');
   const [saveShare, setSaveShare] = useState(false);
+  const [promptPickerOpen, setPromptPickerOpen] = useState(false);
 
   // Source Viewer Drawer
   const [viewerSourceId, setViewerSourceId] = useState<string | null>(null);
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
 
+  const promptPickerRef = useRef<HTMLDivElement | null>(null);
+
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const animatedMessageIdsRef = useRef<Set<string>>(new Set());
+  const prevThreadIdRef = useRef<string>('');
+  const prevMsgCountRef = useRef<number>(0);
+  const threadSearchRef = useRef<string>('');
+  threadSearchRef.current = threadSearch;
+
+  const toggleDesktopSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      setCollapsedTooltip(null);
+      try {
+        window.localStorage.setItem('knowlix_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage errors in restricted iframes
+      }
+      return next;
+    });
+  }, []);
+
+  const showCollapsedTooltip = useCallback(
+    (e: React.MouseEvent<HTMLElement> | React.FocusEvent<HTMLElement>, label: string) => {
+      if (!sidebarCollapsed) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      setCollapsedTooltip({
+        label,
+        top: rect.top + rect.height / 2,
+        left: rect.right + 12,
+      });
+    },
+    [sidebarCollapsed]
+  );
+
+  const hideCollapsedTooltip = useCallback(() => {
+    setCollapsedTooltip(null);
+  }, []);
+
+  // Close mobile/tablet drawer with Escape key
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOpen]);
+
+  // Close quick prompt picker on outside click or Escape
+  useEffect(() => {
+    if (!promptPickerOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (promptPickerRef.current && !promptPickerRef.current.contains(e.target as Node)) {
+        setPromptPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPromptPickerOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [promptPickerOpen]);
+
+  // Clear tooltip when viewport shrinks below desktop breakpoint or sidebar expands
+  useEffect(() => {
+    if (!sidebarCollapsed) setCollapsedTooltip(null);
+  }, [sidebarCollapsed]);
 
   // Sync light/dark/system theme (default pastel glassmorphism light!)
   useEffect(() => {
@@ -203,6 +294,14 @@ export default function App() {
 
   const readySources = useMemo(() => sources.filter((s) => s.status === 'ready'), [sources]);
   const selectedReadySources = useMemo(() => readySources.filter((s) => s.isSelected), [readySources]);
+  const quickWorkflowTemplates = useMemo(() => {
+    if (!activeWorkspace) return templates;
+    return [...templates].sort((a, b) => {
+      const aMatch = a.occupations.includes(activeWorkspace.occupation) ? 0 : a.occupations.includes('general') ? 1 : 2;
+      const bMatch = b.occupations.includes(activeWorkspace.occupation) ? 0 : b.occupations.includes('general') ? 1 : 2;
+      return aMatch - bMatch;
+    });
+  }, [templates, activeWorkspace]);
 
   const loadWorkspaces = useCallback(async (preferId?: string) => {
     const res = await apiRequest<{ workspaces: WorkspaceRecord[] }>('/api/workspaces');
@@ -218,15 +317,16 @@ export default function App() {
     }
   }, []);
 
-  const loadWorkspaceData = useCallback(async (workspaceId: string, searchQ = '') => {
+  const loadWorkspaceData = useCallback(async (workspaceId: string, searchQ?: string) => {
     if (!workspaceId) return;
+    const effectiveQ = searchQ !== undefined ? searchQ : threadSearchRef.current;
     const [dashRes, srcRes, colRes, webRes, thrRes, saRes, spRes, tplRes, repRes] = await Promise.all([
       apiRequest<DashboardSummary>(`/api/workspaces/${workspaceId}/dashboard`).catch(() => null),
       apiRequest<{ sources: SourceRecord[]; jobs: JobRecord[] }>(`/api/workspaces/${workspaceId}/sources`),
       apiRequest<{ collections: CollectionRecord[] }>(`/api/workspaces/${workspaceId}/collections`),
       apiRequest<{ websites: WebsiteSource[] }>(`/api/workspaces/${workspaceId}/websites`),
       apiRequest<{ threads: ChatThread[] }>(
-        `/api/workspaces/${workspaceId}/threads${searchQ ? `?q=${encodeURIComponent(searchQ)}` : ''}`
+        `/api/workspaces/${workspaceId}/threads${effectiveQ ? `?q=${encodeURIComponent(effectiveQ)}` : ''}`
       ),
       apiRequest<{ savedAnswers: SavedAnswer[] }>(`/api/workspaces/${workspaceId}/saved-answers`),
       apiRequest<{ savedPrompts: SavedPrompt[] }>(`/api/workspaces/${workspaceId}/saved-prompts`),
@@ -246,6 +346,27 @@ export default function App() {
     setActiveThreadId((prev) =>
       prev && thrRes.threads.some((t) => t.id === prev) ? prev : thrRes.threads[0]?.id || ''
     );
+  }, []);
+
+  const loadThreadsOnly = useCallback(async (workspaceId: string, searchQ: string) => {
+    if (!workspaceId) return;
+    try {
+      const thrRes = await apiRequest<{ threads: ChatThread[] }>(
+        `/api/workspaces/${workspaceId}/threads${searchQ ? `?q=${encodeURIComponent(searchQ)}` : ''}`
+      );
+      setThreads(thrRes.threads);
+    } catch {
+      // keep existing thread list on transient search error
+    }
+  }, []);
+
+  const loadByokStatus = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ credential: ByokCredentialStatus }>('/api/settings/ai-provider');
+      setByokStatus(res.credential);
+    } catch {
+      setByokStatus(null);
+    }
   }, []);
 
   const loadSuggestions = useCallback(async (workspaceId: string, lang: LanguageCode) => {
@@ -276,11 +397,46 @@ export default function App() {
     }
   }, []);
 
+  // Load workspace data when user or active workspace changes (NOT on every search keystroke!)
   useEffect(() => {
     if (!user || !activeWorkspaceId) return;
-    loadWorkspaceData(activeWorkspaceId, threadSearch).catch(() => {});
+    let cancelled = false;
+    setLoadingWorkspace(true);
+    loadWorkspaceData(activeWorkspaceId)
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingWorkspace(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeWorkspaceId, loadWorkspaceData]);
+
+  // Load BYOK status once per authenticated session
+  useEffect(() => {
+    if (!user) return;
+    loadByokStatus().catch(() => {});
+  }, [user, loadByokStatus]);
+
+  // Load prompt suggestions when workspace or language changes
+  useEffect(() => {
+    if (!user || !activeWorkspaceId) return;
     loadSuggestions(activeWorkspaceId, language).catch(() => {});
-  }, [user, activeWorkspaceId, loadWorkspaceData, loadSuggestions, language, threadSearch]);
+  }, [user, activeWorkspaceId, language, loadSuggestions]);
+
+  // Debounced thread search — fetches ONLY /threads?q=... instead of reloading the entire workspace
+  const firstSearchMountRef = useRef(true);
+  useEffect(() => {
+    if (!user || !activeWorkspaceId) return;
+    if (firstSearchMountRef.current) {
+      firstSearchMountRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      loadThreadsOnly(activeWorkspaceId, threadSearch).catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [user, activeWorkspaceId, threadSearch, loadThreadsOnly]);
 
   useEffect(() => {
     if (!user || !activeWorkspaceId || !activeThreadId) {
@@ -296,17 +452,23 @@ export default function App() {
     if (!hasPending) return;
     const timer = window.setInterval(() => {
       apiRequest('/api/jobs/run', { method: 'POST' })
-        .then(() => loadWorkspaceData(activeWorkspaceId, threadSearch))
+        .then(() => loadWorkspaceData(activeWorkspaceId))
         .catch(() => {});
     }, 3500);
     return () => window.clearInterval(timer);
-  }, [jobs, user, activeWorkspaceId, loadWorkspaceData, threadSearch]);
+  }, [jobs, user, activeWorkspaceId, loadWorkspaceData]);
 
   useEffect(() => {
-    if (chatScrollRef.current && activeView === 'chat') {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-    }
-  }, [messages, sending, activeView]);
+    const el = chatScrollRef.current;
+    if (!el || activeView !== 'chat') return;
+    const threadSwitched = prevThreadIdRef.current !== activeThreadId;
+    const hasNewMessage = messages.length > prevMsgCountRef.current;
+    prevThreadIdRef.current = activeThreadId;
+    prevMsgCountRef.current = messages.length;
+
+    const behavior: ScrollBehavior = threadSwitched ? 'auto' : hasNewMessage || sending ? 'smooth' : 'auto';
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, [messages, sending, activeView, activeThreadId]);
 
   const handleAuthenticated = async (u: UserPublic, s: UserSettings) => {
     setUser(u);
@@ -327,6 +489,7 @@ export default function App() {
     setSessionToken(null);
     setUser(null);
     setSettings(null);
+    setByokStatus(null);
     setWorkspaces([]);
     setActiveWorkspaceId('');
     setMessages([]);
@@ -501,6 +664,8 @@ export default function App() {
       if (replaceMessageId) {
         await loadMessages(activeWorkspaceId, threadId);
       } else {
+        animatedMessageIdsRef.current.add(res.userMessage.id);
+        animatedMessageIdsRef.current.add(res.assistantMessage.id);
         setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
       }
       await loadWorkspaceData(activeWorkspaceId, threadSearch);
@@ -584,48 +749,65 @@ export default function App() {
     <div className="h-screen w-screen overflow-hidden knowlix-canvas relative flex p-2 sm:p-3 lg:p-4 gap-3 lg:gap-4">
       <div className="knowlix-sparkles fixed inset-0" aria-hidden="true" />
 
-      {/* Mobile Sidebar Backdrop */}
+      {/* Mobile/Tablet Sidebar Backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-[#18203B]/45 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-30 bg-[#18203B]/45 backdrop-blur-xs lg:hidden transition-opacity duration-200"
           onClick={() => setSidebarOpen(false)}
           aria-hidden="true"
         />
       )}
 
-      {/* Floating Glass Sidebar matching the visual inspiration */}
+      {/* Floating Glass Sidebar — expanded full width or collapsed desktop icon rail, drawer on mobile/tablet */}
       <aside
-        className={`fixed inset-y-2 left-2 z-40 flex w-[274px] shrink-0 flex-col glass-strong rounded-[28px] transition-transform lg:static lg:inset-auto lg:translate-x-0 ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-[115%]'
-        }`}
+        id="knowlix-sidebar"
+        aria-label="Sidebar navigation"
+        className={`fixed inset-y-2 left-2 z-40 flex w-[274px] shrink-0 flex-col glass-strong rounded-[28px] transition-[width,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:static lg:inset-auto lg:translate-x-0 ${
+          sidebarCollapsed ? 'lg:w-[76px]' : 'lg:w-[274px]'
+        } ${sidebarOpen ? 'translate-x-0' : '-translate-x-[115%]'}`}
       >
         {/* Brand Header */}
-        <div className="flex items-center justify-between px-5 pt-5 pb-3">
+        <div
+          className={`flex items-center pt-5 pb-3 ${
+            sidebarCollapsed ? 'lg:justify-center lg:px-2 px-5 justify-between' : 'justify-between px-5'
+          }`}
+        >
           <button
             type="button"
             onClick={() => {
               setActiveView('dashboard');
               setSidebarOpen(false);
             }}
+            onMouseEnter={(e) => showCollapsedTooltip(e, 'Knowlix AI — Dashboard')}
+            onMouseLeave={hideCollapsedTooltip}
+            onFocus={(e) => showCollapsedTooltip(e, 'Knowlix AI — Dashboard')}
+            onBlur={hideCollapsedTooltip}
+            aria-label="Knowlix AI Dashboard"
+            title={sidebarCollapsed ? 'Knowlix AI' : undefined}
             className="flex items-center gap-2.5 min-w-0 cursor-pointer"
           >
             <KnowlixLogo size={32} />
-            <span className="font-display text-[18px] font-extrabold tracking-tight text-[#26334A] dark:text-[#F4F6FF]">
+            <span
+              className={`font-display text-[18px] font-extrabold tracking-tight text-[#26334A] dark:text-[#F4F6FF] whitespace-nowrap transition-opacity duration-200 ${
+                sidebarCollapsed ? 'lg:hidden' : ''
+              }`}
+            >
               Knowlix AI
             </span>
           </button>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            aria-label="Close menu"
+            aria-label="Close sidebar"
+            title="Close Sidebar"
             className="lg:hidden rounded-full p-1.5 text-[#52607A] hover:bg-white/60 dark:hover:bg-white/10 cursor-pointer"
           >
             <PanelLeftClose className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Pill Search inside Sidebar */}
-        <div className="px-4 pb-3">
+        {/* Pill Search inside Sidebar (hidden when collapsed on desktop) */}
+        <div className={`px-4 pb-3 ${sidebarCollapsed ? 'lg:hidden' : ''}`}>
           <div className="relative">
             <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#64748B] dark:text-[#98A4C7]" />
             <input
@@ -633,13 +815,19 @@ export default function App() {
               value={threadSearch}
               onChange={(e) => setThreadSearch(e.target.value)}
               placeholder="Search chats…"
+              aria-label="Search chats"
               className="w-full glass-input rounded-full pl-9 pr-3 py-2 text-[12.5px]"
             />
           </div>
         </div>
 
         {/* Scrollable Pill Navigation + Chat History Links */}
-        <div className="flex-1 min-h-0 overflow-y-auto pane-scroll px-3.5 space-y-4 pb-3">
+        <div
+          onScroll={hideCollapsedTooltip}
+          className={`flex-1 min-h-0 overflow-y-auto pane-scroll space-y-4 pb-3 ${
+            sidebarCollapsed ? 'lg:px-2.5 px-3.5' : 'px-3.5'
+          }`}
+        >
           <nav aria-label="Main navigation" className="space-y-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -648,25 +836,37 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-label={item.label}
+                  aria-current={active ? 'page' : undefined}
+                  title={sidebarCollapsed ? item.label : undefined}
+                  onMouseEnter={(e) => showCollapsedTooltip(e, item.label)}
+                  onMouseLeave={hideCollapsedTooltip}
+                  onFocus={(e) => showCollapsedTooltip(e, item.label)}
+                  onBlur={hideCollapsedTooltip}
                   onClick={() => {
                     setActiveView(item.id);
                     setSidebarOpen(false);
+                    setCollapsedTooltip(null);
                   }}
-                  className={`w-full flex items-center gap-2.5 rounded-full px-4 py-2.5 text-[13px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                  className={`w-full flex items-center rounded-full text-[13px] font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                    sidebarCollapsed
+                      ? 'lg:h-11 lg:w-11 lg:mx-auto lg:justify-center lg:px-0 gap-2.5 px-4 py-2.5'
+                      : 'gap-2.5 px-4 py-2.5'
+                  } ${
                     active
                       ? 'btn-electric'
                       : 'glass-sub text-[#26334A] dark:text-[#DCE2F6] hover:bg-white/85 dark:hover:bg-white/12'
                   }`}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className={sidebarCollapsed ? 'lg:hidden' : ''}>{item.label}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Compact Chat History quick jump list */}
-          <div className="pt-1 space-y-1.5">
+          {/* Compact Chat History quick jump list (hidden when collapsed on desktop) */}
+          <div className={`pt-1 space-y-1.5 ${sidebarCollapsed ? 'lg:hidden' : ''}`}>
             <div className="flex items-center justify-between px-2">
               <span className="text-[11.5px] font-bold text-[#46556F] dark:text-[#A9B5D6]">
                 Chat History
@@ -701,9 +901,57 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Glass User Menu Card */}
-        <div className="p-3">
-          <div className="glass-sub rounded-[22px] p-3 space-y-2.5">
+        {/* Bottom Glass User Menu Card (switches cleanly to compact icon stack on collapsed desktop) */}
+        <div className={sidebarCollapsed ? 'lg:p-2.5 p-3' : 'p-3'}>
+          {sidebarCollapsed && (
+            <div className="hidden lg:flex flex-col items-center gap-2 glass-sub rounded-[22px] py-2.5 px-1.5">
+              <button
+                type="button"
+                onClick={handleToggleThemeQuick}
+                aria-label="Toggle light or dark theme"
+                title="Switch Light / Dark theme"
+                onMouseEnter={(e) => showCollapsedTooltip(e, 'Switch Theme')}
+                onMouseLeave={hideCollapsedTooltip}
+                onFocus={(e) => showCollapsedTooltip(e, 'Switch Theme')}
+                onBlur={hideCollapsedTooltip}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/75 dark:bg-white/10 text-[#536DFE] dark:text-[#85DDD5] hover:scale-105 transition-transform cursor-pointer"
+              >
+                <Sun className="h-3.5 w-3.5 hidden dark:block" />
+                <Moon className="h-3.5 w-3.5 block dark:hidden" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveView('settings');
+                  setCollapsedTooltip(null);
+                }}
+                aria-label="Account Settings"
+                title="Settings"
+                onMouseEnter={(e) => showCollapsedTooltip(e, 'Settings')}
+                onMouseLeave={hideCollapsedTooltip}
+                onFocus={(e) => showCollapsedTooltip(e, 'Settings')}
+                onBlur={hideCollapsedTooltip}
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[#46556F] dark:text-[#C5CCF0] hover:bg-white/70 dark:hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Settings className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                aria-label="Sign out"
+                title="Sign out"
+                onMouseEnter={(e) => showCollapsedTooltip(e, 'Sign out')}
+                onMouseLeave={hideCollapsedTooltip}
+                onFocus={(e) => showCollapsedTooltip(e, 'Sign out')}
+                onBlur={hideCollapsedTooltip}
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[#DC2626] dark:text-[#F87171] hover:bg-[#FEF2F2]/80 dark:hover:bg-[#2B1214]/60 transition-colors cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className={`glass-sub rounded-[22px] p-3 space-y-2.5 ${sidebarCollapsed ? 'lg:hidden' : ''}`}>
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="truncate text-[13px] font-bold text-[#26334A] dark:text-white">{user.fullName}</p>
@@ -723,7 +971,10 @@ export default function App() {
             <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/55 dark:border-white/10">
               <button
                 type="button"
-                onClick={() => setActiveView('settings')}
+                onClick={() => {
+                  setActiveView('settings');
+                  setSidebarOpen(false);
+                }}
                 className="text-[12px] font-semibold text-[#46556F] dark:text-[#C5CCF0] hover:text-[#536DFE] cursor-pointer"
               >
                 Settings
@@ -741,18 +992,52 @@ export default function App() {
         </div>
       </aside>
 
+      {/* Unclipped Floating Tooltip for Collapsed Desktop Sidebar */}
+      {sidebarCollapsed && collapsedTooltip && (
+        <div
+          role="tooltip"
+          style={{ top: collapsedTooltip.top, left: collapsedTooltip.left }}
+          className="hidden lg:block fixed -translate-y-1/2 z-50 pointer-events-none glass-strong rounded-full px-3 py-1.5 text-[12px] font-semibold text-[#26334A] dark:text-[#F4F6FF] whitespace-nowrap shadow-[0_12px_28px_-10px_rgba(38,51,74,0.3)]"
+        >
+          {collapsedTooltip.label}
+        </div>
+      )}
+
       {/* Main Content Shell */}
       <div className="relative z-10 flex-1 min-w-0 flex flex-col gap-3 lg:gap-4 overflow-hidden">
         {/* Floating Top Pill Bar */}
-        <header className="glass-strong rounded-full px-4 lg:px-5 h-[58px] shrink-0 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="glass-strong rounded-full px-3.5 lg:px-5 h-[58px] shrink-0 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            {/* Mobile / Tablet Off-Canvas Drawer Open Toggle (single control; drawer provides Close button) */}
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open Sidebar"
+                aria-expanded={false}
+                aria-controls="knowlix-sidebar"
+                title="Open Sidebar"
+                className="lg:hidden inline-flex h-9 w-9 items-center justify-center rounded-full glass-sub text-[#26334A] dark:text-white hover:bg-white/80 dark:hover:bg-white/15 transition-colors cursor-pointer shrink-0"
+              >
+                <Menu className="h-4 w-4 text-[#536DFE] dark:text-[#85DDD5]" />
+              </button>
+            )}
+
+            {/* Desktop Expand / Collapse Toggle (single control on lg+ breakpoints) */}
             <button
               type="button"
-              onClick={() => setSidebarOpen(true)}
-              aria-label="Open menu"
-              className="lg:hidden rounded-full p-2 glass-sub text-[#26334A] dark:text-white cursor-pointer"
+              onClick={toggleDesktopSidebar}
+              aria-label={sidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+              aria-expanded={!sidebarCollapsed}
+              aria-controls="knowlix-sidebar"
+              title={sidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+              className="hidden lg:inline-flex h-9 w-9 items-center justify-center rounded-full glass-sub text-[#26334A] dark:text-[#EEF2FF] hover:bg-white/85 dark:hover:bg-white/15 transition-all cursor-pointer shrink-0"
             >
-              <Menu className="h-4 w-4" />
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="h-4 w-4 text-[#536DFE] dark:text-[#85DDD5]" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4 text-[#536DFE] dark:text-[#85DDD5]" />
+              )}
             </button>
 
             <div className="flex items-center gap-2 min-w-0 text-[13.5px]">
@@ -842,6 +1127,8 @@ export default function App() {
                 templates={templates}
                 settings={settings}
                 capabilities={capabilities}
+                byokStatus={byokStatus}
+                loading={loadingWorkspace}
                 onQuickAsk={handleQuickAskFromDashboard}
                 onNewChat={() => handleNewChat()}
                 onOpenKnowledge={() => setActiveView('knowledge')}
@@ -849,6 +1136,7 @@ export default function App() {
                 onOpenProjects={() => setActiveView('projects')}
                 onOpenTools={() => setActiveView('tools')}
                 onOpenUsage={() => setActiveView('usage')}
+                onOpenSettings={() => setActiveView('settings')}
                 onSelectWorkspace={(id) => {
                   setActiveWorkspaceId(id);
                   setScopedSourceIds(undefined);
@@ -867,9 +1155,12 @@ export default function App() {
                 jobs={jobs}
                 collections={collections}
                 capabilities={capabilities}
+                byokStatus={byokStatus}
+                loading={loadingWorkspace}
                 canEdit={canEdit}
-                onRefresh={() => loadWorkspaceData(activeWorkspace.id, threadSearch)}
+                onRefresh={() => loadWorkspaceData(activeWorkspace.id)}
                 onInspectSource={handleInspectSource}
+                onOpenSettings={() => setActiveView('settings')}
               />
             ) : activeView === 'workspaces' ? (
               <WorkspacesView
@@ -901,12 +1192,15 @@ export default function App() {
                 reports={reports}
                 savedAnswers={savedAnswers}
                 websites={websites}
+                sources={sources}
+                byokStatus={byokStatus}
                 canEdit={canEdit}
                 onRunTemplateInChat={(prompt) => {
                   setQuestion(prompt);
                   setActiveView('chat');
                 }}
-                onRefresh={() => loadWorkspaceData(activeWorkspace.id, threadSearch)}
+                onRefresh={() => loadWorkspaceData(activeWorkspace.id)}
+                onOpenSettings={() => setActiveView('settings')}
               />
             ) : activeView === 'usage' ? (
               <SubscriptionUsageView
@@ -914,6 +1208,7 @@ export default function App() {
                 summary={dashboard}
                 settings={settings}
                 capabilities={capabilities}
+                byokStatus={byokStatus}
                 onOpenSettings={() => setActiveView('settings')}
                 onOpenKnowledge={() => setActiveView('knowledge')}
               />
@@ -932,6 +1227,7 @@ export default function App() {
                   setWorkspaces((prev) => prev.map((item) => (item.id === ws.id ? ws : item)));
                 }}
                 onAccountDeleted={handleSignOut}
+                onByokStatusChanged={setByokStatus}
               />
             ) : activeView === 'history' ? (
               <div className="flex-1 overflow-y-auto pane-scroll p-5 sm:p-6 lg:p-8 max-w-[1080px] w-full mx-auto space-y-6">
@@ -1133,7 +1429,7 @@ export default function App() {
                 )}
 
                 {/* Messages Stream */}
-                <div ref={chatScrollRef} className="flex-1 overflow-y-auto pane-scroll px-4 sm:px-7 py-6">
+                <div ref={chatScrollRef} className="flex-1 overflow-y-auto pane-scroll chat-scroll-smooth px-4 sm:px-7 py-6">
                   <div className="max-w-[820px] mx-auto space-y-5">
                     {messages.length === 0 ? (
                       <div className="py-8 flex flex-col items-center text-center space-y-5">
@@ -1163,13 +1459,19 @@ export default function App() {
                         )}
                       </div>
                     ) : (
-                      messages.map((msg) => (
+                      messages.map((msg) => {
+                        const isIncoming = animatedMessageIdsRef.current.has(msg.id);
+                        return (
                         <article
                           key={msg.id}
                           className={
                             msg.role === 'user'
-                              ? 'ml-auto max-w-[82%] rounded-[24px] rounded-br-md bg-[#536DFE] px-5 py-3.5 text-[14.5px] leading-relaxed text-white shadow-[0_12px_26px_-10px_rgba(83,109,254,0.65)]'
-                              : 'glass-strong rounded-[24px] rounded-bl-md p-5 space-y-3'
+                              ? `ml-auto max-w-[82%] rounded-[24px] rounded-br-md bg-[#536DFE] px-5 py-3.5 text-[14.5px] leading-relaxed text-white shadow-[0_12px_26px_-10px_rgba(83,109,254,0.65)] ${
+                                  isIncoming ? 'chat-msg-user-enter' : ''
+                                }`
+                              : `glass-strong rounded-[24px] rounded-bl-md p-5 space-y-3 ${
+                                  isIncoming ? 'chat-msg-assistant-enter' : ''
+                                }`
                           }
                         >
                           {msg.role === 'user' ? (
@@ -1271,13 +1573,21 @@ export default function App() {
                             </>
                           )}
                         </article>
-                      ))
+                        );
+                      })
                     )}
 
                     {sending && (
-                      <div className="glass-strong rounded-[24px] px-5 py-4 flex items-center gap-3 text-[13.5px] text-[#52607A] dark:text-[#A9B5D6]">
+                      <div className="chat-msg-assistant-enter glass-strong rounded-[24px] rounded-bl-md px-5 py-4 flex items-center gap-3 text-[13.5px] text-[#52607A] dark:text-[#A9B5D6]">
                         <AiOrb size="sm" pulse />
-                        <span>Retrieving passages and verifying citations…</span>
+                        <span className="flex items-center gap-2">
+                          Retrieving passages and verifying citations
+                          <span className="inline-flex items-center gap-1" aria-hidden="true">
+                            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#536DFE] dark:bg-[#85DDD5]" />
+                            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#536DFE] dark:bg-[#85DDD5]" />
+                            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#536DFE] dark:bg-[#85DDD5]" />
+                          </span>
+                        </span>
                       </div>
                     )}
                   </div>
@@ -1313,6 +1623,138 @@ export default function App() {
                         )}
                       </div>
                     )}
+                    {/* Pre-saved Prompt Quick-Picker Dropdown directly above composer */}
+                    <div ref={promptPickerRef} className="relative flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        aria-expanded={promptPickerOpen}
+                        aria-haspopup="listbox"
+                        onClick={() => setPromptPickerOpen((open) => !open)}
+                        className="glass-sub inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold text-[#26334A] dark:text-[#EEF2FF] hover:bg-white/85 dark:hover:bg-white/15 cursor-pointer transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-[#536DFE] dark:text-[#85DDD5]" />
+                        <span>Quick Prompts</span>
+                        <span className="text-[10.5px] font-mono opacity-65 tabular-nums">
+                          ({savedPrompts.length + quickWorkflowTemplates.length})
+                        </span>
+                        {promptPickerOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5 opacity-70" />
+                        )}
+                      </button>
+
+                      {promptPickerOpen && (
+                        <div
+                          role="listbox"
+                          aria-label="Pre-saved prompts and occupation workflows"
+                          className="absolute bottom-full left-0 mb-2 w-full sm:w-[440px] max-h-[310px] overflow-y-auto pane-scroll glass-strong rounded-[22px] p-3 z-30 shadow-[0_20px_48px_-14px_rgba(38,51,74,0.32)] space-y-3"
+                        >
+                          {savedPrompts.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="px-2 text-[11px] font-bold uppercase tracking-wider text-[#536DFE] dark:text-[#85DDD5]">
+                                Saved Workspace Prompts
+                              </p>
+                              {savedPrompts.map((sp) => (
+                                <div
+                                  key={sp.id}
+                                  className="flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 hover:bg-white/75 dark:hover:bg-white/10 transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setQuestion(sp.prompt);
+                                      setPromptPickerOpen(false);
+                                    }}
+                                    className="flex-1 min-w-0 text-left cursor-pointer"
+                                  >
+                                    <p className="text-[12.5px] font-semibold text-[#26334A] dark:text-white truncate">
+                                      {sp.title}
+                                    </p>
+                                    <p className="text-[11px] text-[#52607A] dark:text-[#A9B5D6] truncate">
+                                      {sp.prompt}
+                                    </p>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sending}
+                                    onClick={() => {
+                                      setPromptPickerOpen(false);
+                                      void handleSendMessage(sp.prompt);
+                                    }}
+                                    title="Run prompt immediately"
+                                    aria-label={`Run ${sp.title} now`}
+                                    className="btn-electric inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full disabled:opacity-45 cursor-pointer"
+                                  >
+                                    <Send className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between px-2">
+                              <p className="text-[11px] font-bold uppercase tracking-wider text-[#52607A] dark:text-[#A9B5D6]">
+                                Occupation Workflows · {occupationLabel(activeWorkspace.occupation)}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPromptPickerOpen(false);
+                                  setActiveView('tools');
+                                }}
+                                className="text-[11px] font-semibold text-[#536DFE] dark:text-[#85DDD5] hover:underline cursor-pointer"
+                              >
+                                Manage
+                              </button>
+                            </div>
+                            {quickWorkflowTemplates.length === 0 ? (
+                              <p className="px-2 py-2 text-[12px] text-[#64748B] dark:text-[#8E9BBF]">
+                                No workflow templates yet. Create one in AI Tools.
+                              </p>
+                            ) : (
+                              quickWorkflowTemplates.map((tpl) => (
+                                <div
+                                  key={tpl.id}
+                                  className="flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 hover:bg-white/75 dark:hover:bg-white/10 transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setQuestion(tpl.promptTemplate);
+                                      setPromptPickerOpen(false);
+                                    }}
+                                    className="flex-1 min-w-0 text-left cursor-pointer"
+                                  >
+                                    <p className="text-[12.5px] font-semibold text-[#26334A] dark:text-white truncate">
+                                      {tpl.title}
+                                    </p>
+                                    <p className="text-[11px] text-[#52607A] dark:text-[#A9B5D6] truncate">
+                                      {tpl.description || tpl.promptTemplate}
+                                    </p>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sending}
+                                    onClick={() => {
+                                      setPromptPickerOpen(false);
+                                      void handleSendMessage(tpl.promptTemplate);
+                                    }}
+                                    title="Run workflow immediately"
+                                    aria-label={`Run ${tpl.title} now`}
+                                    className="btn-electric inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full disabled:opacity-45 cursor-pointer"
+                                  >
+                                    <Send className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();

@@ -39,6 +39,7 @@ import { createSampleWorkspacePdf } from './exports.ts';
 import { ByokError, resolveGeminiCredentialForUser, type ResolvedGeminiCredential } from './byok.ts';
 import {
   DEFAULT_GEMINI_MODEL,
+  EMBEDDING_DIM,
   EMBEDDING_MODEL,
   EMBEDDING_VERSION,
   embedTextWithStatus,
@@ -988,7 +989,10 @@ export function getWorkspaceDashboard(workspaceId: string, userId: string): Dash
   const sources = db.sources
     .filter((s) => s.workspaceId === workspaceId && !s.deletedAt)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const wsChunks = db.chunks.filter((ch) => ch.workspaceId === workspaceId);
+  const activeVersionBySource = new Map(sources.map((s) => [s.id, s.currentVersion]));
+  const wsChunks = db.chunks.filter(
+    (ch) => ch.workspaceId === workspaceId && activeVersionBySource.get(ch.sourceId) === ch.versionNumber
+  );
   const wsThreads = db.threads
     .filter((t) => t.workspaceId === workspaceId && t.userId === userId)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -1649,23 +1653,66 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
     persistDb();
 
     const drafts = buildSemanticChunks(extractedPages);
+
+    // Reuse existing vectors for unchanged passages (same model/version & normalized text) to save customer API quota.
+    const reusableVectors = new Map<string, number[]>();
+    for (const oldCh of db.chunks) {
+      if (
+        oldCh.sourceId === source.id &&
+        oldCh.embeddingModel === EMBEDDING_MODEL &&
+        oldCh.embeddingVersion === EMBEDDING_VERSION &&
+        Array.isArray(oldCh.embedding) &&
+        oldCh.embedding.length === EMBEDDING_DIM
+      ) {
+        reusableVectors.set(sha256Text(oldCh.cleanedExcerpt), oldCh.embedding);
+      }
+    }
+
     db.chunks = db.chunks.filter((ch) => ch.sourceId !== source.id);
 
+    const MAX_EMBED_CHUNKS_PER_SOURCE = 60;
+    const EMBED_BATCH_SIZE = 3;
     const shortPrefix = source.id.slice(0, 8);
     let embeddedCount = 0;
     let embeddingError: string | null = null;
+
+    const vectors: Array<number[] | null> = new Array(drafts.length).fill(null);
+
+    // First fill cached/unchanged vectors locally (zero API cost)
+    const pendingIndices: number[] = [];
     for (let i = 0; i < drafts.length; i++) {
-      const d = drafts[i];
-      let vec: number[] | null = null;
-      if (ownerCredential && !embeddingError && embeddedCount < 10) {
-        const res = await embedTextWithStatus(ownerCredential, d.cleanedExcerpt);
-        if (res.vector) {
-          vec = res.vector;
-          embeddedCount += 1;
-        } else if (res.errorMessage) {
-          embeddingError = res.errorMessage;
+      const cachedVec = reusableVectors.get(sha256Text(drafts[i].cleanedExcerpt));
+      if (cachedVec) {
+        vectors[i] = cachedVec;
+        embeddedCount += 1;
+      } else if (pendingIndices.length < MAX_EMBED_CHUNKS_PER_SOURCE) {
+        pendingIndices.push(i);
+      }
+    }
+
+    // Generate missing vectors in small concurrent batches using ONLY the owner's BYOK key
+    if (ownerCredential && pendingIndices.length > 0) {
+      for (let b = 0; b < pendingIndices.length; b += EMBED_BATCH_SIZE) {
+        if (embeddingError) break;
+        const batch = pendingIndices.slice(b, b + EMBED_BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map((idx) => embedTextWithStatus(ownerCredential!, drafts[idx].cleanedExcerpt))
+        );
+        for (let j = 0; j < batch.length; j++) {
+          const res = results[j];
+          if (res.vector) {
+            vectors[batch[j]] = res.vector;
+            embeddedCount += 1;
+          } else if (res.errorMessage && !embeddingError) {
+            embeddingError = res.errorMessage;
+          }
         }
       }
+    }
+
+    for (let i = 0; i < drafts.length; i++) {
+      const d = drafts[i];
+      const vec = vectors[i];
       db.chunks.push({
         id: crypto.randomUUID(),
         evidenceId: `EV-${shortPrefix}-v${source.currentVersion}-p${d.pageNumber}-${i + 1}`,
@@ -1703,12 +1750,17 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
     source.embeddingModel = embeddedCount > 0 ? EMBEDDING_MODEL : null;
     source.embeddingVersion = embeddedCount > 0 ? EMBEDDING_VERSION : null;
 
-    if (job.jobType === 'reindex_embeddings' && embeddingError && embeddedCount === 0) {
+    if (job.jobType === 'reindex_embeddings' && embeddingError) {
+      const partialNote =
+        embeddedCount > 0
+          ? `Indexed ${embeddedCount}/${drafts.length} chunks before error: ${embeddingError}`
+          : embeddingError;
       job.status = 'failed';
-      job.currentStep = 'embedding_failed';
-      job.lastError = embeddingError.slice(0, 300);
+      job.currentStep = embeddedCount > 0 ? 'embedding_partial_error' : 'embedding_failed';
+      job.lastError = partialNote.slice(0, 300);
       job.updatedAt = new Date().toISOString();
       source.status = 'ready';
+      source.progressPct = 100;
       source.errorMessage = job.lastError;
       source.updatedAt = job.updatedAt;
       persistDb();
@@ -1718,10 +1770,14 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
     // Mark READY after extraction & chunking; preserve honest note if embeddings were skipped due to BYOK
     source.status = 'ready';
     source.progressPct = 100;
-    source.errorMessage = embeddingError ? embeddingError.slice(0, 300) : null;
+    source.errorMessage = embeddingError
+      ? embeddingError.slice(0, 300)
+      : embeddedCount === 0 && !ownerCredential && byokUnavailableReason
+      ? null
+      : null;
     source.updatedAt = new Date().toISOString();
     job.status = 'completed';
-    job.currentStep = 'ready';
+    job.currentStep = embeddedCount > 0 ? 'ready_hybrid' : 'ready_keyword_only';
     job.cursorPage = extractedPages.length;
     job.lastError = embeddingError ? embeddingError.slice(0, 300) : null;
     job.updatedAt = source.updatedAt;

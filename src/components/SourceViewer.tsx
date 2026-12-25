@@ -9,6 +9,7 @@ import {
   FileText,
   RefreshCw,
   Save,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { CitationItem, SourcePageRecord, SourceRecord } from '../../shared/types.ts';
@@ -43,6 +44,10 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
   const [draftText, setDraftText] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<string | null>(null);
+  const [summaryText, setSummaryText] = useState<string | null>(null);
+  const [summaryModel, setSummaryModel] = useState<string | null>(null);
+  const [summarizing, setSummarizing] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [pdfRenderError, setPdfRenderError] = useState<string | null>(null);
   const [pdfPageCount, setPdfPageCount] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -55,6 +60,9 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
     setError(null);
     setDownloadUrl(null);
     setSaveNote(null);
+    setSummaryText(null);
+    setSummaryModel(null);
+    setSummaryError(null);
 
     Promise.all([
       apiRequest<{ source: SourceRecord; pages: SourcePageRecord[] }>(
@@ -165,6 +173,24 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
       setSaveNote(err instanceof Error ? err.message : 'Could not save correction.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSummarize = async () => {
+    if (!source || summarizing) return;
+    setSummarizing(true);
+    setSummaryError(null);
+    try {
+      const res = await apiRequest<{ summary: string; modelUsed?: string }>(
+        `/api/workspaces/${workspaceId}/sources/${source.id}/summarize`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      setSummaryText(res.summary);
+      setSummaryModel(res.modelUsed || null);
+    } catch (err) {
+      setSummaryError(err instanceof Error ? err.message : 'Unable to summarize this source.');
+    } finally {
+      setSummarizing(false);
     }
   };
 
@@ -342,6 +368,15 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
             )}
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={summarizing}
+                onClick={handleSummarize}
+                className="btn-electric inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${summarizing ? 'animate-spin' : ''}`} />
+                {summarizing ? 'Summarizing…' : 'AI Summary'}
+              </button>
               {downloadUrl && (
                 <a
                   href={downloadUrl}
@@ -365,6 +400,24 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
                 </a>
               )}
             </div>
+
+            {summaryError && (
+              <div role="alert" className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 p-3 text-[12.5px] text-[#991B1B] dark:text-[#FECACA]">
+                {summaryError}
+              </div>
+            )}
+
+            {summaryText && (
+              <div className="rounded-2xl border border-[#85DDD5]/80 bg-[#F0FDFA]/80 dark:bg-[#0C2625]/70 p-3.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-[#0F766E] dark:text-[#85DDD5]">
+                  <span>AI Summary (BYOK Draft)</span>
+                  {summaryModel && <span className="font-mono opacity-80">{summaryModel}</span>}
+                </div>
+                <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[#26334A] dark:text-[#E2E8F0]">
+                  {summaryText}
+                </p>
+              </div>
+            )}
           </div>
         )}
 
@@ -426,9 +479,13 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reprocess`, { method: 'POST' });
-                  setSaveNote('Reprocessing job queued.');
-                  onSourceUpdated?.();
+                  try {
+                    await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reprocess`, { method: 'POST' });
+                    setSaveNote('Reprocessing job queued.');
+                    onSourceUpdated?.();
+                  } catch (err) {
+                    setSaveNote(err instanceof Error ? err.message : 'Could not queue reprocessing.');
+                  }
                 }}
                 className="glass-sub inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[12.5px] font-semibold cursor-pointer"
               >

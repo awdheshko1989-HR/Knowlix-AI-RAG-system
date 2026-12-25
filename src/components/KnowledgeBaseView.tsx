@@ -5,13 +5,21 @@ import {
   Database,
   FileUp,
   FolderPlus,
+  KeyRound,
   RefreshCw,
+  Sparkles,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { CollectionRecord, JobRecord, SourceRecord, SystemCapabilities } from '../../shared/types.ts';
-import { apiRequest, formatBytes } from '../lib/api.ts';
+import type {
+  ByokCredentialStatus,
+  CollectionRecord,
+  JobRecord,
+  SourceRecord,
+  SystemCapabilities,
+} from '../../shared/types.ts';
+import { ApiError, apiRequest, formatBytes } from '../lib/api.ts';
 
 interface KnowledgeBaseViewProps {
   workspaceId: string;
@@ -19,9 +27,12 @@ interface KnowledgeBaseViewProps {
   jobs: JobRecord[];
   collections: CollectionRecord[];
   capabilities: SystemCapabilities | null;
+  byokStatus?: ByokCredentialStatus | null;
+  loading?: boolean;
   canEdit: boolean;
   onRefresh: () => void;
   onInspectSource: (sourceId: string) => void;
+  onOpenSettings?: () => void;
 }
 
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
@@ -30,15 +41,21 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   jobs,
   collections,
   capabilities,
+  byokStatus,
+  loading = false,
   canEdit,
   onRefresh,
   onInspectSource,
+  onOpenSettings,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [reindexingAll, setReindexingAll] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState('');
   const [filterCollection, setFilterCollection] = useState<string>('all');
   const [showPaste, setShowPaste] = useState(false);
@@ -47,6 +64,22 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   const [pasteTags, setPasteTags] = useState('');
   const [newColName, setNewColName] = useState('');
   const [showNewCol, setShowNewCol] = useState(false);
+
+  const captureError = (err: unknown, fallback: string) => {
+    setError(err instanceof Error ? err.message : fallback);
+    if (err instanceof ApiError && err.data && typeof err.data === 'object' && 'code' in err.data) {
+      const codeVal = (err.data as { code?: unknown }).code;
+      setErrorCode(typeof codeVal === 'string' ? codeVal : null);
+    } else {
+      setErrorCode(null);
+    }
+  };
+
+  const clearStatus = () => {
+    setError(null);
+    setErrorCode(null);
+    setNotice(null);
+  };
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!canEdit || !fileList || fileList.length === 0) return;
@@ -115,49 +148,93 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
   const handleToggleSelect = async (source: SourceRecord) => {
     if (!canEdit) return;
-    await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isSelected: !source.isSelected }),
-    });
-    onRefresh();
+    setError(null);
+    setErrorCode(null);
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isSelected: !source.isSelected }),
+      });
+      onRefresh();
+    } catch (err) {
+      captureError(err, 'Could not update source selection.');
+    }
   };
 
   const handleDelete = async (source: SourceRecord) => {
     if (!canEdit) return;
-    setError(null);
+    clearStatus();
     try {
       await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}`, { method: 'DELETE' });
+      setConfirmDeleteId(null);
       setNotice(`Removed "${source.title}" and purged derived chunks and vectors immediately.`);
       onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete source.');
+      captureError(err, 'Could not delete source.');
     }
   };
 
   const handleReprocess = async (source: SourceRecord) => {
     if (!canEdit) return;
-    await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reprocess`, { method: 'POST' });
-    setNotice(`Queued full reprocessing for "${source.title}".`);
-    onRefresh();
+    clearStatus();
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reprocess`, { method: 'POST' });
+      setNotice(`Queued full reprocessing for "${source.title}".`);
+      onRefresh();
+    } catch (err) {
+      captureError(err, 'Could not queue reprocessing.');
+    }
   };
 
   const handleReindex = async (source: SourceRecord) => {
     if (!canEdit) return;
-    await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reindex`, { method: 'POST' });
-    setNotice(`Queued embedding re-index (${capabilities?.embeddingModel || 'gemini-embedding-2'}) for "${source.title}".`);
-    onRefresh();
+    clearStatus();
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/sources/${source.id}/reindex`, { method: 'POST' });
+      setNotice(`Queued embedding re-index (${capabilities?.embeddingModel || 'gemini-embedding-2'}) for "${source.title}".`);
+      onRefresh();
+    } catch (err) {
+      captureError(err, 'Could not queue embedding re-index.');
+    }
+  };
+
+  const handleReindexAll = async () => {
+    if (!canEdit || reindexingAll) return;
+    clearStatus();
+    setReindexingAll(true);
+    try {
+      const res = await apiRequest<{ queued: number; message?: string }>(
+        `/api/workspaces/${workspaceId}/sources/reindex-all`,
+        { method: 'POST' }
+      );
+      setNotice(
+        res.message ||
+          `Queued semantic vector generation for ${res.queued} source${res.queued === 1 ? '' : 's'}.`
+      );
+      onRefresh();
+    } catch (err) {
+      captureError(err, 'Could not start vector generation.');
+    } finally {
+      setReindexingAll(false);
+    }
   };
 
   const handleCreateCollection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newColName.trim() || !canEdit) return;
-    await apiRequest(`/api/workspaces/${workspaceId}/collections`, {
-      method: 'POST',
-      body: JSON.stringify({ name: newColName.trim() }),
-    });
-    setNewColName('');
-    setShowNewCol(false);
-    onRefresh();
+    clearStatus();
+    try {
+      await apiRequest(`/api/workspaces/${workspaceId}/collections`, {
+        method: 'POST',
+        body: JSON.stringify({ name: newColName.trim() }),
+      });
+      setNewColName('');
+      setShowNewCol(false);
+      setNotice('Project collection created.');
+      onRefresh();
+    } catch (err) {
+      captureError(err, 'Could not create project collection.');
+    }
   };
 
   const filtered = sources.filter((s) => {
@@ -168,6 +245,9 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   });
 
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running' || j.status === 'failed');
+  const sourcesMissingVectors = sources.filter(
+    (s) => s.status === 'ready' && s.chunkCount > 0 && s.embeddedChunkCount < s.chunkCount
+  );
 
   return (
     <div className="flex-1 overflow-y-auto pane-scroll p-5 sm:p-6 lg:p-8 max-w-[1220px] w-full mx-auto space-y-5">
@@ -180,6 +260,17 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         </div>
         {canEdit && (
           <div className="flex items-center gap-2 flex-wrap">
+            {sourcesMissingVectors.length > 0 && (
+              <button
+                type="button"
+                disabled={reindexingAll}
+                onClick={handleReindexAll}
+                className="glass-sub inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold text-[#536DFE] dark:text-[#85DDD5] hover:bg-white/85 dark:hover:bg-white/15 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${reindexingAll ? 'animate-spin' : ''}`} />
+                {reindexingAll ? 'Queuing…' : `Generate Vectors (${sourcesMissingVectors.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowNewCol((v) => !v)}
@@ -254,13 +345,42 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       )}
 
       {error && (
-        <div role="alert" className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 px-4 py-3 text-[13px] text-[#991B1B] dark:text-[#FECACA]">
-          {error}
+        <div
+          role="alert"
+          className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 px-4 py-3 text-[13px] text-[#991B1B] dark:text-[#FECACA] flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <span className="flex-1 min-w-[200px]">{error}</span>
+          {errorCode?.startsWith('BYOK_') && onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="btn-electric inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Connect Gemini Key
+            </button>
+          )}
         </div>
       )}
       {notice && (
         <div role="status" className="rounded-2xl border border-[#85DDD5] bg-[#F0FDFA]/90 dark:bg-[#0C2625]/85 px-4 py-3 text-[13px] text-[#0F766E] dark:text-[#85DDD5]">
           {notice}
+        </div>
+      )}
+      {!error && canEdit && sourcesMissingVectors.length > 0 && byokStatus && byokStatus.status !== 'connected' && (
+        <div className="glass-panel rounded-[22px] border border-[#FCD34D]/75 bg-[#FFFBEB]/75 dark:bg-[#271C08]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] text-[#92400E] dark:text-[#FDE68A]">
+          <span>
+            {sourcesMissingVectors.length} source{sourcesMissingVectors.length === 1 ? '' : 's'} currently use keyword BM25 search only. Connect your Gemini key to generate semantic vectors.
+          </span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="font-semibold underline hover:opacity-80 cursor-pointer whitespace-nowrap"
+            >
+              Open AI Provider &amp; API Keys
+            </button>
+          )}
         </div>
       )}
 
@@ -331,8 +451,14 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
           <button
             type="button"
             onClick={async () => {
-              await apiRequest('/api/jobs/run', { method: 'POST' });
-              onRefresh();
+              clearStatus();
+              try {
+                await apiRequest('/api/jobs/run', { method: 'POST' });
+                setNotice('Processed pending ingestion queue.');
+                onRefresh();
+              } catch (err) {
+                captureError(err, 'Could not process background queue.');
+              }
             }}
             className="inline-flex items-center gap-1.5 font-semibold hover:underline cursor-pointer whitespace-nowrap"
           >
@@ -376,7 +502,13 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         />
       </div>
 
-      {filtered.length === 0 ? (
+      {loading && sources.length === 0 ? (
+        <div className="glass-panel rounded-[26px] p-6 space-y-3" aria-busy="true" aria-label="Loading sources">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="h-12 rounded-2xl bg-white/55 dark:bg-white/10 animate-pulse" />
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="glass-panel rounded-[26px] p-10 text-center text-[14px] text-[#52607A] dark:text-[#A9B5D6]">
           No sources match your current filter. Upload a document or paste text above to begin.
         </div>
@@ -447,8 +579,29 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                       {s.status === 'ready' ? 'Ready' : s.status === 'failed' ? 'Failed' : `${s.status.replace('_', ' ')} (${s.progressPct}%)`}
                     </span>
                     <p className="mt-0.5 text-[11px] font-mono text-[#52607A] dark:text-[#98A4C7] tabular-nums">
-                      {s.embeddingModel ? `${s.embeddingModel} · ${s.embeddedChunkCount}/${s.chunkCount}` : 'Keyword index'}
+                      {s.embeddedChunkCount > 0
+                        ? `${s.embeddingModel || 'vectors'} · ${s.embeddedChunkCount}/${s.chunkCount}`
+                        : `Keyword BM25 · 0/${s.chunkCount} vec`}
                     </p>
+                    {s.chunkCount > 0 && (
+                      <div className="mt-1 h-1.5 w-24 rounded-full bg-white/55 dark:bg-white/10 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            s.embeddedChunkCount >= s.chunkCount
+                              ? 'bg-[#16A34A]'
+                              : s.embeddedChunkCount > 0
+                              ? 'bg-[#536DFE]'
+                              : 'bg-[#F59E0B]/65'
+                          }`}
+                          style={{
+                            width: `${Math.max(
+                              s.embeddedChunkCount === 0 ? 6 : 0,
+                              Math.min(100, Math.round((s.embeddedChunkCount / s.chunkCount) * 100))
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    )}
                   </td>
                   <td className="py-3.5 px-3 align-top text-[12.5px] text-[#52607A] dark:text-[#A9B5D6] whitespace-nowrap">
                     {s.approvalStatus === 'verified' ? 'Approved' : s.approvalStatus === 'draft' ? 'Draft' : 'Unverified'}
@@ -458,35 +611,54 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                   </td>
                   {canEdit && (
                     <td className="py-3.5 pl-3 pr-5 align-top text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleReindex(s)}
-                          title="Re-index embeddings"
-                          aria-label={`Re-index embeddings for ${s.title}`}
-                          className="p-1.5 rounded-full text-[#46556F] dark:text-[#BAC5E2] hover:bg-white/70 dark:hover:bg-white/10 cursor-pointer"
-                        >
-                          <Database className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleReprocess(s)}
-                          title="Reprocess document"
-                          aria-label={`Reprocess ${s.title}`}
-                          className="p-1.5 rounded-full text-[#46556F] dark:text-[#BAC5E2] hover:bg-white/70 dark:hover:bg-white/10 cursor-pointer"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(s)}
-                          title="Delete and purge derived chunks/vectors"
-                          aria-label={`Delete ${s.title}`}
-                          className="p-1.5 rounded-full text-[#DC2626] dark:text-[#F87171] hover:bg-[#FEF2F2]/80 dark:hover:bg-[#2B1214]/70 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                      {confirmDeleteId === s.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(s)}
+                            className="rounded-full bg-[#DC2626] px-2.5 py-1 text-[11.5px] font-semibold text-white hover:bg-[#B91C1C] cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="glass-sub rounded-full px-2.5 py-1 text-[11.5px] font-semibold text-[#46556F] dark:text-[#DCE2F6] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleReindex(s)}
+                            title="Re-index embeddings"
+                            aria-label={`Re-index embeddings for ${s.title}`}
+                            className="p-1.5 rounded-full text-[#46556F] dark:text-[#BAC5E2] hover:bg-white/70 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            <Database className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReprocess(s)}
+                            title="Reprocess document"
+                            aria-label={`Reprocess ${s.title}`}
+                            className="p-1.5 rounded-full text-[#46556F] dark:text-[#BAC5E2] hover:bg-white/70 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(s.id)}
+                            title="Delete and purge derived chunks/vectors"
+                            aria-label={`Delete ${s.title}`}
+                            className="p-1.5 rounded-full text-[#DC2626] dark:text-[#F87171] hover:bg-[#FEF2F2]/80 dark:hover:bg-[#2B1214]/70 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   )}
                 </tr>

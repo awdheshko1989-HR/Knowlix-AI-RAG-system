@@ -38,6 +38,7 @@ import {
   EMBEDDING_MODEL,
   EMBEDDING_VERSION,
   classifyGeminiError,
+  compareDocumentsWithGemini,
   discoverModels,
   embedTextWithStatus,
   formatGeminiError,
@@ -49,6 +50,7 @@ import {
   testGeminiConnection,
   type StructuredClaimOutput,
 } from './server/gemini.ts';
+import { buildLocalDocumentComparison } from './server/compare.ts';
 import { retrieveHybridEvidence, verifyQuoteAgainstExcerpt } from './server/retrieval.ts';
 import {
   checkRateLimit,
@@ -1046,6 +1048,157 @@ app.post('/api/workspaces/:workspaceId/sources/:sourceId/reindex', requireAuth, 
   }
 });
 
+app.post(
+  '/api/workspaces/:workspaceId/sources/reindex-all',
+  requireAuth,
+  applyRateLimit('reindex_all', 6, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const workspaceId = String(req.params.workspaceId);
+      requireWorkspaceEditor(workspaceId, req.userId!);
+      // Verify the calling user has their own BYOK key before queuing bulk reindexing
+      await resolveGeminiCredentialForUser(req.userId!);
+
+      const sources = listWorkspaceSources(workspaceId, req.userId!).filter(
+        (s) => s.status === 'ready' && s.chunkCount > 0 && s.embeddedChunkCount < s.chunkCount
+      );
+      if (sources.length === 0) {
+        res.json({ queued: 0, message: 'All ready sources already have semantic vectors.' });
+        return;
+      }
+
+      const jobs = sources.map((s) =>
+        queueReprocessJob(workspaceId, s.id, req.userId!, 'reindex_embeddings')
+      );
+      logAuditEvent({
+        workspaceId,
+        userId: req.userId!,
+        action: 'workspace_reindex_queued',
+        resourceType: 'workspace',
+        resourceId: workspaceId,
+        summary: `Queued semantic vector generation for ${jobs.length} source(s).`,
+      });
+      // Start processing queued reindex jobs immediately without blocking the 202 response
+      setImmediate(() => {
+        void runPendingJobs(Math.min(jobs.length + 1, 10)).catch(() => {});
+      });
+
+      res.status(202).json({
+        queued: jobs.length,
+        jobs,
+        message: `Queued semantic vector generation for ${jobs.length} source${jobs.length === 1 ? '' : 's'} using your Gemini API key.`,
+      });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      sendError(res, err);
+    }
+  }
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/sources/compare',
+  requireAuth,
+  applyRateLimit('compare_sources', 15, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const workspaceId = String(req.params.workspaceId);
+      const parsed = z
+        .object({
+          sourceIdA: z.string().min(1),
+          sourceIdB: z.string().min(1),
+          mode: z.enum(['local', 'gemini']).default('local'),
+          language: z.enum(['en', 'hi', 'hinglish']).optional(),
+        })
+        .parse(req.body);
+
+      if (parsed.sourceIdA === parsed.sourceIdB) {
+        res.status(400).json({ error: 'Choose two different sources to compare.' });
+        return;
+      }
+
+      const sourceA = getWorkspaceSource(workspaceId, parsed.sourceIdA, req.userId!);
+      const sourceB = getWorkspaceSource(workspaceId, parsed.sourceIdB, req.userId!);
+      const db = getDb();
+
+      const pagesA = db.pages
+        .filter((p) => p.sourceId === sourceA.id && p.versionNumber === sourceA.currentVersion)
+        .sort((a, b) => a.pageNumber - b.pageNumber);
+      const pagesB = db.pages
+        .filter((p) => p.sourceId === sourceB.id && p.versionNumber === sourceB.currentVersion)
+        .sort((a, b) => a.pageNumber - b.pageNumber);
+
+      if (pagesA.length === 0 || pagesB.length === 0) {
+        res.status(400).json({
+          error: 'Both selected sources need extracted text before they can be compared.',
+        });
+        return;
+      }
+
+      const result = buildLocalDocumentComparison(
+        {
+          id: sourceA.id,
+          title: sourceA.title,
+          versionNumber: sourceA.currentVersion,
+          docCategory: sourceA.docCategory,
+          pageCount: sourceA.pageCount || pagesA.length,
+          pages: pagesA.map((p) => ({ pageNumber: p.pageNumber, cleanedText: p.cleanedText })),
+        },
+        {
+          id: sourceB.id,
+          title: sourceB.title,
+          versionNumber: sourceB.currentVersion,
+          docCategory: sourceB.docCategory,
+          pageCount: sourceB.pageCount || pagesB.length,
+          pages: pagesB.map((p) => ({ pageNumber: p.pageNumber, cleanedText: p.cleanedText })),
+        }
+      );
+
+      if (parsed.mode === 'gemini') {
+        const userSettings = getOrCreateSettings(req.userId!);
+        const credential = await resolveGeminiCredentialForUser(req.userId!);
+        const lang = (parsed.language || userSettings.preferredLanguage || 'en') as LanguageCode;
+        const textA = pagesA.map((p) => p.cleanedText).join('\n\n');
+        const textB = pagesB.map((p) => p.cleanedText).join('\n\n');
+        const aiAnalysis = await compareDocumentsWithGemini(credential, {
+          titleA: sourceA.title,
+          textA,
+          titleB: sourceB.title,
+          textB,
+          language: lang,
+          model: userSettings.selectedModel,
+        });
+        result.mode = 'gemini_semantic';
+        result.modelUsed = userSettings.selectedModel;
+        result.aiAnalysis = aiAnalysis;
+        result.note = `Semantic comparison generated with your Gemini API key (${userSettings.selectedModel}). Draft for human review.`;
+      } else {
+        result.note =
+          'Local side-by-side clause and numeric-delta comparison (no AI model called). Switch to AI Semantic Compare to analyze meaning with your Gemini key.';
+      }
+
+      res.json({ comparison: result });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: 'Invalid comparison request.' });
+        return;
+      }
+      const classified = classifyGeminiError(err);
+      if (classified.code.startsWith('BYOK_') || classified.code === 'UPSTREAM_ERROR') {
+        res.status(classified.httpStatus).json({ error: classified.message, code: classified.code });
+        return;
+      }
+      sendError(res, err);
+    }
+  }
+);
+
 app.get('/api/workspaces/:workspaceId/sources/:sourceId/pages', requireAuth, (req: AuthRequest, res) => {
   try {
     const workspaceId = String(req.params.workspaceId);
@@ -1684,8 +1837,11 @@ app.post(
         }
       }
 
+      const hasEmbeddedChunks = activeChunks.some(
+        (c) => Array.isArray(c.embedding) && c.embedding.length > 0
+      );
       const queryEmbedding =
-        parsed.mode === 'gemini' && userCredential
+        parsed.mode === 'gemini' && userCredential && hasEmbeddedChunks
           ? (await embedTextWithStatus(userCredential, parsed.question)).vector
           : null;
       const retrieval = retrieveHybridEvidence({
@@ -1919,7 +2075,13 @@ app.post(
         }
       }
 
-      const notes: string[] = [`Ranking: ${retrieval.rankingMethod}`];
+      const notes: string[] = [
+        `Ranking: ${retrieval.rankingMethod}`,
+        `Evidence confidence: ${retrieval.confidenceLevel}`,
+      ];
+      if (!hasEmbeddedChunks) {
+        notes.push('Semantic vectors are not yet generated for this workspace — retrieval used BM25 keyword ranking.');
+      }
       if (retrieval.weakEvidence) {
         notes.push('Weak or missing direct evidence in the active search scope — verify before relying on this answer.');
       }

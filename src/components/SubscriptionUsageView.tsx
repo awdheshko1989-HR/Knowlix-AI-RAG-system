@@ -1,6 +1,13 @@
 import React from 'react';
 import { Check, Database, FileBarChart2, MessageSquare, Sparkles } from 'lucide-react';
-import type { DashboardSummary, SystemCapabilities, UserSettings, WorkspaceRecord } from '../../shared/types.ts';
+import type {
+  ByokCredentialStatus,
+  DashboardSummary,
+  SystemCapabilities,
+  UserSettings,
+  WorkspaceRecord,
+} from '../../shared/types.ts';
+import { deriveAiEngineStatus } from '../../shared/aiStatus.ts';
 import { AiOrb } from './AiOrb.tsx';
 
 interface SubscriptionUsageViewProps {
@@ -8,6 +15,7 @@ interface SubscriptionUsageViewProps {
   summary: DashboardSummary | null;
   settings: UserSettings;
   capabilities: SystemCapabilities | null;
+  byokStatus?: ByokCredentialStatus | null;
   onOpenSettings: () => void;
   onOpenKnowledge: () => void;
 }
@@ -17,9 +25,11 @@ export const SubscriptionUsageView: React.FC<SubscriptionUsageViewProps> = ({
   summary,
   settings,
   capabilities,
+  byokStatus,
   onOpenSettings,
   onOpenKnowledge,
 }) => {
+  const engineStatus = deriveAiEngineStatus(byokStatus, summary);
   const usageCards = [
     { label: 'Ready Sources', value: summary?.readySources ?? 0, sub: `${summary?.totalSources ?? 0} total uploaded`, icon: Database },
     { label: 'Indexed Passages', value: summary?.totalChunks ?? 0, sub: `${summary?.embeddedChunks ?? 0} with vectors`, icon: Sparkles },
@@ -81,8 +91,18 @@ export const SubscriptionUsageView: React.FC<SubscriptionUsageViewProps> = ({
                 {capabilities?.storageMode === 'supabase' ? 'Supabase Connected' : 'Local Server Storage'}
               </p>
             </div>
-            <span className="glass-sub rounded-full px-3.5 py-1.5 text-[12px] font-semibold text-[#536DFE] dark:text-[#85DDD5]">
-              Preview · No Billing
+            <span
+              className={`glass-sub rounded-full px-3.5 py-1.5 text-[12px] font-semibold whitespace-nowrap ${
+                engineStatus.tone === 'ok'
+                  ? 'text-[#0F766E] dark:text-[#85DDD5]'
+                  : engineStatus.tone === 'error'
+                  ? 'text-[#DC2626] dark:text-[#F87171]'
+                  : engineStatus.tone === 'warn'
+                  ? 'text-[#B45309] dark:text-[#FCD34D]'
+                  : 'text-[#536DFE] dark:text-[#85DDD5]'
+              }`}
+            >
+              {engineStatus.label}
             </span>
           </div>
 

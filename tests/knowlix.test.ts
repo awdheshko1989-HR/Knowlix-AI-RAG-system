@@ -57,10 +57,15 @@ import {
 } from '../server/byok.ts';
 import { generateThreadPdfReport } from '../server/exports.ts';
 import {
+  EMBEDDING_DIM,
   classifyGeminiError,
   isGeminiConfigured,
+  normalizeEmbeddingVector,
   testGeminiConnection,
 } from '../server/gemini.ts';
+import { buildLocalDocumentComparison } from '../server/compare.ts';
+import { deriveAiEngineStatus } from '../shared/aiStatus.ts';
+import type { ByokCredentialStatus } from '../shared/types.ts';
 
 const createdUserIds: string[] = [];
 
@@ -374,6 +379,84 @@ describe('Knowlix AI — Extraction, Chunk Quality & Grounded Retrieval (Unit)',
       history: [],
     });
     assert.equal(weakRes.weakEvidence, true);
+    assert.equal(weakRes.confidenceLevel, 'low');
+    assert.equal(weakRes.rankingMethod, 'keyword-bm25-rrf-v2');
+  });
+
+  it('applies BM25 exact code boost, bidirectional adjacent expansion, and hybrid vector ranking label', () => {
+    const mk = (
+      id: string,
+      evidenceId: string,
+      idx: number,
+      text: string,
+      embedding: number[] | null = null
+    ): IndexedChunk => ({
+      id,
+      evidenceId,
+      sourceId: 's-bm25',
+      workspaceId: 'ws-bm25',
+      sourceTitle: 'Maintenance Manual',
+      sourceKind: 'txt',
+      docCategory: 'sop_procedure',
+      region: 'Global',
+      documentDate: '2026-10-01',
+      versionNumber: 1,
+      pageNumber: 1,
+      chunkIndex: idx,
+      sheetName: null,
+      sectionPath: `Sec ${idx}`,
+      sectionRef: `Sec ${idx}`,
+      rawExcerpt: text,
+      cleanedExcerpt: text,
+      startOffset: idx * 100,
+      endOffset: idx * 100 + text.length,
+      bbox: null,
+      mediaStartSec: null,
+      mediaEndSec: null,
+      hasException: false,
+      hasNegation: false,
+      approvalStatus: 'verified',
+      embeddingModel: embedding ? 'gemini-embedding-2' : null,
+      embeddingVersion: embedding ? 'v1-768d' : null,
+      embedding,
+    });
+
+    const chunks: IndexedChunk[] = [
+      mk('p0', 'EP0', 0, 'Pre-check note: isolate electrical breaker before touching the cooling assembly.'),
+      mk('p1', 'EP1', 1, 'Alarm code C-17 triggers immediate bypass shutdown and operator log entry.'),
+      mk('p2', 'EP2', 2, 'Post-shutdown note: wait 15 minutes before opening the inspection hatch.'),
+      mk('p3', 'EP3', 3, 'General overview of cooling maintenance schedules and quarterly checklists.'),
+    ];
+
+    // Exact code C-17 must rank EP1 first AND pull both EP0 (prev) and EP2 (next) via bidirectional expansion
+    const codeRes = retrieveHybridEvidence({
+      chunks,
+      query: 'What does alarm code C-17 require?',
+      queryEmbedding: null,
+      filter: { workspaceId: 'ws-bm25', includeAdjacent: true },
+      history: [],
+    });
+    assert.equal(codeRes.results[0].chunk.evidenceId, 'EP1');
+    assert.equal(codeRes.results.some((r) => r.chunk.evidenceId === 'EP0'), true, 'Previous adjacent chunk should be expanded');
+    assert.equal(codeRes.results.some((r) => r.chunk.evidenceId === 'EP2'), true, 'Next adjacent chunk should be expanded');
+    assert.ok(codeRes.confidenceLevel === 'high' || codeRes.confidenceLevel === 'moderate');
+    assert.equal(codeRes.weakEvidence, false);
+
+    // When embeddings exist, rankingMethod switches to hybrid vector+bm25
+    const vecChunks: IndexedChunk[] = [
+      mk('v0', 'EV0', 0, 'Quarterly valve seal lubrication guide.', [0.9, 0.1, 0.0]),
+      mk('v1', 'EV1', 1, 'Annual fire extinguisher inspection note.', [0.0, 0.1, 0.9]),
+    ];
+    const hybridRes = retrieveHybridEvidence({
+      chunks: vecChunks,
+      query: 'valve lubrication schedule',
+      queryEmbedding: [0.95, 0.05, 0.0],
+      filter: { workspaceId: 'ws-bm25', includeAdjacent: false },
+      history: [],
+    });
+    assert.equal(hybridRes.rankingMethod, 'hybrid-bm25-rrf-v2 (vector+bm25)');
+    assert.equal(hybridRes.results[0].chunk.evidenceId, 'EV0');
+    assert.equal(hybridRes.weakEvidence, false);
   });
 });
 
@@ -723,6 +806,155 @@ describe('Knowlix AI — Conversation Thread PDF Export (Unit)', () => {
     assert.equal(buffer.subarray(0, 5).toString('utf8'), '%PDF-');
     assert.ok(buffer.length > 1500, 'Generated PDF should contain full formatted layout');
     assert.equal(citationCount, 1, 'Identical citations across messages should be deduplicated');
+  });
+});
+
+describe('Knowlix AI — Embedding Validation, AI Status & Document Comparison (Unit)', () => {
+  it('validates 768-dim embedding vectors, L2-normalizes values, and rejects malformed vectors', () => {
+    assert.equal(normalizeEmbeddingVector([1, 2, 3]), null, 'Wrong dimension must be rejected');
+    const zeros = new Array<number>(EMBEDDING_DIM).fill(0);
+    assert.equal(normalizeEmbeddingVector(zeros), null, 'Zero-norm vector must be rejected');
+    const withNaN = new Array<number>(EMBEDDING_DIM).fill(1);
+    withNaN[42] = Number.NaN;
+    assert.equal(normalizeEmbeddingVector(withNaN), null, 'NaN values must be rejected');
+
+    const raw = new Array<number>(EMBEDDING_DIM).fill(2);
+    const norm = normalizeEmbeddingVector(raw);
+    assert.ok(norm);
+    assert.equal(norm.length, EMBEDDING_DIM);
+    const lengthSq = norm.reduce((acc, v) => acc + v * v, 0);
+    assert.ok(Math.abs(lengthSq - 1) < 1e-6, 'Normalized vector should have unit length');
+  });
+
+  it('derives all 7 AI engine and search states honestly from verified backend fields', () => {
+    const baseByok = (status: ByokCredentialStatus['status'], configured = status !== 'not_configured'): ByokCredentialStatus => ({
+      provider: 'gemini',
+      configured,
+      status,
+      maskedKey: configured ? 'AIza••••1234' : null,
+      selectedModel: 'gemini-helium',
+      storageMode: 'memory_ephemeral',
+      encryptionReady: true,
+      demoModeEnabled: false,
+      keyVersion: configured ? 1 : 0,
+      lastTestedAt: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      updatedAt: null,
+    });
+
+    assert.equal(
+      deriveAiEngineStatus(baseByok('connected'), {
+        activeJobs: 2,
+        processingSources: 1,
+        totalChunks: 14,
+        embeddedChunks: 4,
+        readySources: 3,
+      }).label,
+      'Indexing in Progress'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('invalid_key'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 14,
+        embeddedChunks: 0,
+        readySources: 4,
+      }).label,
+      'AI Provider Error'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('connected'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 14,
+        embeddedChunks: 14,
+        readySources: 4,
+      }).label,
+      'Hybrid Search Active'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('not_configured'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 14,
+        embeddedChunks: 10,
+        readySources: 4,
+      }).label,
+      'Semantic Search Active'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('connected'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 14,
+        embeddedChunks: 0,
+        readySources: 4,
+      }).label,
+      'Gemini Connected'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('not_configured'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 14,
+        embeddedChunks: 0,
+        readySources: 4,
+      }).label,
+      'Keyword Search Only'
+    );
+    assert.equal(
+      deriveAiEngineStatus(baseByok('not_configured'), {
+        activeJobs: 0,
+        processingSources: 0,
+        totalChunks: 0,
+        embeddedChunks: 0,
+        readySources: 0,
+      }).label,
+      'AI Provider Not Connected'
+    );
+  });
+
+  it('compares two documents side-by-side and detects modified clauses, numeric deltas, and unique lines', () => {
+    const comp = buildLocalDocumentComparison(
+      {
+        id: 'src-a',
+        title: 'Cooling SOP Rev 1',
+        versionNumber: 1,
+        docCategory: 'sop_procedure',
+        pageCount: 1,
+        pages: [
+          {
+            pageNumber: 1,
+            cleanedText:
+              'Maximum outlet pressure is 4.5 bar during normal operation.\nInspect pump seals every Monday morning.\nLegacy manual valve check required before shift.',
+          },
+        ],
+      },
+      {
+        id: 'src-b',
+        title: 'Cooling SOP Rev 2',
+        versionNumber: 2,
+        docCategory: 'sop_procedure',
+        pageCount: 1,
+        pages: [
+          {
+            pageNumber: 1,
+            cleanedText:
+              'Maximum outlet pressure is 3.8 bar during normal operation.\nInspect pump seals every Monday morning.\nAutomated telemetry alert notifies supervisor on pressure spike.',
+          },
+        ],
+      }
+    );
+
+    assert.equal(comp.stats.sameCount, 1);
+    assert.equal(comp.stats.modifiedCount, 1);
+    assert.equal(comp.stats.onlyACount, 1);
+    assert.equal(comp.stats.onlyBCount, 1);
+    assert.equal(comp.numericChanges.length >= 1, true);
+    assert.equal(comp.numericChanges[0].valueA, '4.5 bar');
+    assert.equal(comp.numericChanges[0].valueB, '3.8 bar');
+    assert.ok(comp.sharedTerms.includes('pressure'));
   });
 });
 
