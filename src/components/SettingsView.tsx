@@ -5,7 +5,6 @@ import {
   Globe2,
   Monitor,
   Moon,
-  RefreshCw,
   Shield,
   ShieldCheck,
   Sun,
@@ -16,7 +15,6 @@ import {
 import type {
   AuditEventRecord,
   LanguageCode,
-  ModelInfo,
   OccupationDomain,
   SystemCapabilities,
   ThemeMode,
@@ -28,6 +26,7 @@ import type {
   WorkspaceType,
 } from '../../shared/types.ts';
 import { OCCUPATION_OPTIONS, apiRequest, getSessionToken } from '../lib/api.ts';
+import { AiProviderSettings } from './AiProviderSettings.tsx';
 
 interface SettingsViewProps {
   user: UserPublic;
@@ -91,11 +90,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     Boolean(settings.privacy?.crashDiagnosticsEnabled)
   );
   const [selectedModel, setSelectedModel] = useState(settings.selectedModel);
-
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [discoverNote, setDiscoverNote] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
-  const [testing, setTesting] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<string | null>(null);
@@ -179,38 +173,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onUpdated(user, updated);
     } catch {
       // already updated visually
-    }
-  };
-
-  const handleDiscover = async () => {
-    setDiscoverNote('Checking available Gemini models…');
-    try {
-      const res = await apiRequest<{ connected: boolean; models: ModelInfo[]; note: string }>(
-        '/api/models/discover'
-      );
-      setModels(res.models);
-      setDiscoverNote(res.note);
-    } catch (err) {
-      setDiscoverNote(err instanceof Error ? err.message : 'Unable to discover models.');
-    }
-  };
-
-  const handleTest = async () => {
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const res = await apiRequest<{ ok: boolean; message: string }>('/api/models/test', {
-        method: 'POST',
-        body: JSON.stringify({ model: selectedModel }),
-      });
-      setTestResult({ ok: res.ok, message: res.message });
-    } catch (err) {
-      setTestResult({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Connection test failed.',
-      });
-    } finally {
-      setTesting(false);
     }
   };
 
@@ -365,28 +327,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </p>
       </div>
 
-      {/* Environment Status (No API key input boxes) */}
+      {/* AI Provider & API Keys (Customer BYOK) */}
+      <AiProviderSettings
+        selectedModel={selectedModel}
+        capabilities={capabilities}
+        onModelChanged={(nextModel) => {
+          setSelectedModel(nextModel);
+          onUpdated(user, { ...settings, selectedModel: nextModel });
+        }}
+      />
+
+      {/* Storage Status */}
       <section className={cardCls}>
         <div className="flex items-center gap-2 font-semibold text-[14.5px] text-[#26334A] dark:text-[#F4F6FF]">
           <ShieldCheck className="h-4 w-4 text-[#536DFE] dark:text-[#85DDD5]" />
-          Environment Status
+          Database &amp; Storage Status
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13.5px]">
           <div className="glass-sub rounded-2xl px-4 py-3">
-            <span className="text-[#52607A] dark:text-[#A9B5D6]">Database &amp; Storage:</span>{' '}
+            <span className="text-[#52607A] dark:text-[#A9B5D6]">Workspace Storage:</span>{' '}
             <strong className="text-[#26334A] dark:text-white">
               {capabilities?.storageMode === 'supabase' ? 'Supabase Connected' : 'Local Server Storage'}
             </strong>
           </div>
           <div className="glass-sub rounded-2xl px-4 py-3">
-            <span className="text-[#52607A] dark:text-[#A9B5D6]">Gemini AI Service:</span>{' '}
-            <strong className={capabilities?.geminiConfigured ? 'text-[#0F766E] dark:text-[#85DDD5]' : 'text-[#B45309] dark:text-[#FCD34D]'}>
-              {capabilities?.geminiConfigured ? 'Configured on Server' : 'Not Configured Yet'}
+            <span className="text-[#52607A] dark:text-[#A9B5D6]">Customer Key Mode:</span>{' '}
+            <strong className="text-[#0F766E] dark:text-[#85DDD5]">
+              Bring Your Own Key (No Silent Fallback)
             </strong>
           </div>
         </div>
         <p className="text-[12.5px] text-[#52607A] dark:text-[#A9B5D6] leading-relaxed">
-          API keys stay strictly in your hosting environment (<span className="font-mono">GEMINI_API_KEY</span>, <span className="font-mono">NEXT_PUBLIC_SUPABASE_URL</span>, <span className="font-mono">NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY</span>, <span className="font-mono">SUPABASE_SECRET_KEY</span>). See <span className="font-mono">BEGINNER.md</span>.
+          Database and server encryption secrets (<span className="font-mono">NEXT_PUBLIC_SUPABASE_URL</span>, <span className="font-mono">SUPABASE_SECRET_KEY</span>, <span className="font-mono">BYOK_ENCRYPTION_KEY</span>) stay strictly in your hosting environment. See <span className="font-mono">BEGINNER.md</span>.
         </p>
       </section>
 
@@ -527,43 +499,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
 
-        <section className={cardCls}>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-display text-[18px] font-bold text-[#26334A] dark:text-[#F4F6FF]">AI Model Selection</h2>
-              <p className="text-[12.5px] text-[#52607A] dark:text-[#A9B5D6]">
-                Embeddings: {capabilities?.embeddingModel || 'gemini-embedding-2'} ({capabilities?.embeddingVersion || 'v1-768d'})
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={handleDiscover} className="glass-sub inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[12.5px] font-semibold text-[#26334A] dark:text-[#EEF2FF] cursor-pointer whitespace-nowrap">
-                <RefreshCw className="h-3.5 w-3.5" />
-                Discover Models
-              </button>
-              <button type="button" disabled={testing} onClick={handleTest} className="btn-electric inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12.5px] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap">
-                {testing ? 'Testing…' : 'Test Connection'}
-              </button>
-            </div>
-          </div>
-          <select id="modelSelect" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} className={inputCls}>
-            {(models.length > 0
-              ? models
-              : [
-                  { id: 'gemini-helium', label: 'Gemini Helium (Recommended)', tier: 'standard', description: '' },
-                  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast)', tier: 'light', description: '' },
-                  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Paid tier)', tier: 'paid', description: '' },
-                ]
-            ).map((m) => (
-              <option key={m.id} value={m.id} className="bg-white text-[#26334A]">{m.label}</option>
-            ))}
-          </select>
-          {discoverNote && <p className="text-[12.5px] text-[#52607A] dark:text-[#A9B5D6]">{discoverNote}</p>}
-          {testResult && (
-            <div role="status" className={`rounded-2xl border px-4 py-2.5 text-[13px] ${testResult.ok ? 'border-[#85DDD5] bg-[#F0FDFA]/90 dark:bg-[#0C2625]/80 text-[#0F766E] dark:text-[#85DDD5]' : 'border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/80 text-[#991B1B] dark:text-[#FECACA]'}`}>
-              {testResult.message}
-            </div>
-          )}
-        </section>
 
         <section className={cardCls}>
           <div className="flex items-center gap-2">

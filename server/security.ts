@@ -316,10 +316,121 @@ export function resetRateLimitsForTests(): void {
 }
 
 // =============================================================================
-// Non-sensitive Structured Logger (never logs secrets, passwords, or document text)
+// Secret Redaction & AES-256-GCM BYOK Encryption Helpers
 // =============================================================================
 
-const REDACT_KEYS = /password|secret|token|apikey|api_key|authorization|content|rawtext|cleanedtext|excerpt|quote|body/i;
+const REDACT_KEYS = /password|secret|token|apikey|api_key|encrypted|auth_tag|authtag|authorization|content|rawtext|cleanedtext|excerpt|quote|body/i;
+const GOOGLE_KEY_PATTERN = /AIza[0-9A-Za-z_-]{10,}/g;
+const BEARER_PATTERN = /Bearer\s+[A-Za-z0-9._-]+/gi;
+
+export function redactSecrets(input: string, extraSecrets: string[] = []): string {
+  let out = String(input || '');
+  for (const secret of extraSecrets) {
+    if (secret && secret.length >= 6) {
+      out = out.split(secret).join('[REDACTED_KEY]');
+    }
+  }
+  out = out.replace(GOOGLE_KEY_PATTERN, '[REDACTED_KEY]');
+  out = out.replace(BEARER_PATTERN, 'Bearer [REDACTED]');
+  return out;
+}
+
+export function maskApiKey(apiKey: string): string {
+  const clean = apiKey.trim();
+  if (clean.length <= 8) return '••••••••';
+  const prefix = clean.slice(0, 4);
+  const suffix = clean.slice(-4);
+  return `${prefix}••••••${suffix}`;
+}
+
+export interface EncryptedSecretPayload {
+  ciphertext: string; // base64
+  iv: string; // base64 (12-byte GCM nonce)
+  authTag: string; // base64 (16-byte GCM tag)
+  algorithm: 'aes-256-gcm';
+}
+
+const EPHEMERAL_DEV_BYOK_KEY = crypto.randomBytes(32);
+
+function parseEncryptionKey(raw: string): Buffer | null {
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  try {
+    const b64 = Buffer.from(trimmed, 'base64');
+    if (b64.length === 32) return b64;
+  } catch {
+    // ignore invalid base64
+  }
+  return null;
+}
+
+export function isByokEncryptionConfigured(): boolean {
+  const raw = process.env.BYOK_ENCRYPTION_KEY || '';
+  return Boolean(raw && parseEncryptionKey(raw));
+}
+
+function getByokEncryptionKey(allowEphemeralDevFallback: boolean): Buffer {
+  const raw = process.env.BYOK_ENCRYPTION_KEY || '';
+  if (raw) {
+    const parsed = parseEncryptionKey(raw);
+    if (!parsed) {
+      throw new Error(
+        'BYOK_ENCRYPTION_KEY is invalid. Provide a 32-byte key encoded as 64 hex characters or base64.'
+      );
+    }
+    return parsed;
+  }
+  if (allowEphemeralDevFallback && process.env.NODE_ENV !== 'production') {
+    return EPHEMERAL_DEV_BYOK_KEY;
+  }
+  throw new Error(
+    'BYOK_ENCRYPTION_KEY is not configured on the server. Add a dedicated 32-byte BYOK_ENCRYPTION_KEY before saving customer API keys.'
+  );
+}
+
+/**
+ * Encrypts a customer API key using AES-256-GCM with AAD bound to userId + provider
+ * so ciphertext cannot be transplanted across users or providers.
+ */
+export function encryptSecretAesGcm(
+  plaintext: string,
+  aadContext: string,
+  options?: { allowEphemeralDevFallback?: boolean }
+): EncryptedSecretPayload {
+  const key = getByokEncryptionKey(Boolean(options?.allowEphemeralDevFallback));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(aadContext, 'utf8'));
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return {
+    ciphertext: encrypted.toString('base64'),
+    iv: iv.toString('base64'),
+    authTag: authTag.toString('base64'),
+    algorithm: 'aes-256-gcm',
+  };
+}
+
+export function decryptSecretAesGcm(
+  payload: EncryptedSecretPayload,
+  aadContext: string,
+  options?: { allowEphemeralDevFallback?: boolean }
+): string {
+  const key = getByokEncryptionKey(Boolean(options?.allowEphemeralDevFallback));
+  const iv = Buffer.from(payload.iv, 'base64');
+  const authTag = Buffer.from(payload.authTag, 'base64');
+  const ciphertext = Buffer.from(payload.ciphertext, 'base64');
+  if (iv.length !== 12 || authTag.length !== 16) {
+    throw new Error('Stored credential payload is malformed.');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(aadContext, 'utf8'));
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString('utf8');
+}
 
 export function safeLog(level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>): void {
   const cleanMeta: Record<string, unknown> = {};
@@ -328,13 +439,13 @@ export function safeLog(level: 'info' | 'warn' | 'error', event: string, meta?: 
       if (REDACT_KEYS.test(k)) {
         cleanMeta[k] = '[REDACTED]';
       } else if (typeof v === 'string') {
-        cleanMeta[k] = v.slice(0, 140);
+        cleanMeta[k] = redactSecrets(v).slice(0, 140);
       } else {
         cleanMeta[k] = v;
       }
     }
   }
-  const line = JSON.stringify({ ts: new Date().toISOString(), level, event, ...cleanMeta });
+  const line = JSON.stringify({ ts: new Date().toISOString(), level, event: redactSecrets(event), ...cleanMeta });
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);
   else console.info(line);

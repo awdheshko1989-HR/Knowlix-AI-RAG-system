@@ -17,9 +17,12 @@ import {
 } from '../server/retrieval.ts';
 import {
   checkRateLimit,
+  decryptSecretAesGcm,
+  encryptSecretAesGcm,
   frameUntrustedExcerpt,
   hashPassword,
   isPrivateIp,
+  redactSecrets,
   resetRateLimitsForTests,
   safeLog,
   signToken,
@@ -43,7 +46,21 @@ import {
   runPendingJobs,
   seedSampleWorkspaceForUser,
 } from '../server/store.ts';
-import { isGeminiConfigured, testGeminiConnection } from '../server/gemini.ts';
+import {
+  ByokError,
+  clearMemoryVaultForTests,
+  getUserGeminiKeyStatus,
+  inspectEncryptedMemoryEntryForTests,
+  removeUserGeminiKey,
+  resolveGeminiCredentialForUser,
+  saveUserGeminiKey,
+} from '../server/byok.ts';
+import { generateThreadPdfReport } from '../server/exports.ts';
+import {
+  classifyGeminiError,
+  isGeminiConfigured,
+  testGeminiConnection,
+} from '../server/gemini.ts';
 
 const createdUserIds: string[] = [];
 
@@ -432,17 +449,295 @@ describe('Knowlix AI — Tenant Isolation, RBAC, Deletion Purge & Data Export (S
   });
 });
 
+describe('Knowlix AI — BYOK Encryption, Per-User Isolation & Error Classification', () => {
+  it('encrypts secrets with AES-256-GCM, rejects tampering, and blocks cross-user AAD reuse', () => {
+    const testMasterKey = 'a1'.repeat(32); // 32 bytes (64 hex chars)
+    const prevKey = process.env.BYOK_ENCRYPTION_KEY;
+    process.env.BYOK_ENCRYPTION_KEY = testMasterKey;
+    try {
+      const secret = 'AIzaSyFakeSecretValueForUnitTestOnly12345';
+      const enc = encryptSecretAesGcm(secret, 'user-alice:gemini');
+      assert.equal(enc.algorithm, 'aes-256-gcm');
+      assert.equal(enc.ciphertext.includes(secret), false, 'Ciphertext must never contain plaintext');
+
+      // Correct AAD decrypts cleanly
+      assert.equal(decryptSecretAesGcm(enc, 'user-alice:gemini'), secret);
+
+      // Cross-user AAD swap must fail
+      assert.throws(() => decryptSecretAesGcm(enc, 'user-bob:gemini'));
+
+      // Tampered ciphertext must fail authentication tag check
+      const tampered = { ...enc, ciphertext: `${enc.ciphertext.slice(0, -2)}AA` };
+      assert.throws(() => decryptSecretAesGcm(tampered, 'user-alice:gemini'));
+    } finally {
+      if (prevKey === undefined) delete process.env.BYOK_ENCRYPTION_KEY;
+      else process.env.BYOK_ENCRYPTION_KEY = prevKey;
+    }
+  });
+
+  it('redacts Google API keys, bearer tokens, and exact secrets from error strings', () => {
+    const secretKey = 'AIzaSyUnitTestSecretKey9876543210ABC';
+    const raw = `Upstream failed for ${secretKey} with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`;
+    const scrubbed = redactSecrets(raw, [secretKey]);
+    assert.equal(scrubbed.includes(secretKey), false);
+    assert.equal(scrubbed.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+    assert.equal(scrubbed.includes('[REDACTED]'), true);
+  });
+
+  it('isolates Customer A and Customer B keys, supports rotation/deletion, and never silently falls back to server GEMINI_API_KEY', async () => {
+    clearMemoryVaultForTests();
+    const prevMaster = process.env.BYOK_ENCRYPTION_KEY;
+    const prevServerKey = process.env.GEMINI_API_KEY;
+    const prevDemo = process.env.ENABLE_SERVER_GEMINI_DEMO;
+    process.env.BYOK_ENCRYPTION_KEY = 'b2'.repeat(32);
+    process.env.GEMINI_API_KEY = 'AIzaSyServerOwnerPersonalKeyDoNotConsume';
+    process.env.ENABLE_SERVER_GEMINI_DEMO = 'false';
+
+    try {
+      const keyAlice1 = 'AIzaSyAlicePrimaryKey11111111111111';
+      const keyAlice2 = 'AIzaSyAliceRotatedKey22222222222222';
+      const keyBob = 'AIzaSyBobDedicatedKey33333333333333';
+
+      // Save Alice's and Bob's separate keys
+      const aliceSaved = await saveUserGeminiKey('alice-id', keyAlice1, 'gemini-helium');
+      assert.equal(aliceSaved.configured, true);
+      assert.equal(aliceSaved.keyVersion, 1);
+      assert.equal(aliceSaved.maskedKey?.includes(keyAlice1), false, 'Masked preview must not leak full key');
+
+      await saveUserGeminiKey('bob-id', keyBob, 'gemini-3.5-flash-lite');
+
+      // Raw vault entry contains zero plaintext
+      const rawAlice = inspectEncryptedMemoryEntryForTests('alice-id');
+      assert.ok(rawAlice);
+      assert.equal(JSON.stringify(rawAlice).includes(keyAlice1), false);
+
+      // Each user resolves strictly their own key
+      const resolvedAlice = await resolveGeminiCredentialForUser('alice-id');
+      const resolvedBob = await resolveGeminiCredentialForUser('bob-id');
+      assert.equal(resolvedAlice.apiKey, keyAlice1);
+      assert.equal(resolvedAlice.source, 'user_byok');
+      assert.equal(resolvedBob.apiKey, keyBob);
+      assert.equal(resolvedBob.source, 'user_byok');
+
+      // Rotate Alice's key -> increments version, leaves Bob untouched
+      const rotated = await saveUserGeminiKey('alice-id', keyAlice2, 'gemini-helium');
+      assert.equal(rotated.keyVersion, 2);
+      assert.equal((await resolveGeminiCredentialForUser('alice-id')).apiKey, keyAlice2);
+      assert.equal((await resolveGeminiCredentialForUser('bob-id')).apiKey, keyBob);
+
+      // Unconfigured user MUST throw BYOK_KEY_REQUIRED and never touch server GEMINI_API_KEY
+      await assert.rejects(
+        () => resolveGeminiCredentialForUser('charlie-no-key', { allowInternalDemo: true }),
+        (err: unknown) => err instanceof ByokError && err.code === 'BYOK_KEY_REQUIRED'
+      );
+
+      // Internal demo mode works ONLY when explicitly enabled AND opted in
+      process.env.ENABLE_SERVER_GEMINI_DEMO = 'true';
+      await assert.rejects(
+        () => resolveGeminiCredentialForUser('charlie-no-key'),
+        (err: unknown) => err instanceof ByokError && err.code === 'BYOK_KEY_REQUIRED'
+      );
+      const demoCred = await resolveGeminiCredentialForUser('charlie-no-key', { allowInternalDemo: true });
+      assert.equal(demoCred.source, 'internal_demo');
+      assert.equal(demoCred.apiKey, process.env.GEMINI_API_KEY);
+
+      // Remove Alice's key -> Alice fails closed while Bob continues working
+      await removeUserGeminiKey('alice-id');
+      assert.equal((await getUserGeminiKeyStatus('alice-id', 'gemini-helium')).configured, false);
+      assert.equal((await resolveGeminiCredentialForUser('bob-id')).apiKey, keyBob);
+
+      // Ensure .knowlix-data/store.json never stores customer API keys
+      const storePath = path.resolve(process.cwd(), '.knowlix-data', 'store.json');
+      if (fs.existsSync(storePath)) {
+        const storeText = fs.readFileSync(storePath, 'utf8');
+        assert.equal(storeText.includes(keyAlice1), false);
+        assert.equal(storeText.includes(keyAlice2), false);
+        assert.equal(storeText.includes(keyBob), false);
+      }
+    } finally {
+      clearMemoryVaultForTests();
+      if (prevMaster === undefined) delete process.env.BYOK_ENCRYPTION_KEY;
+      else process.env.BYOK_ENCRYPTION_KEY = prevMaster;
+      if (prevServerKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevServerKey;
+      if (prevDemo === undefined) delete process.env.ENABLE_SERVER_GEMINI_DEMO;
+      else process.env.ENABLE_SERVER_GEMINI_DEMO = prevDemo;
+    }
+  });
+
+  it('classifies invalid, expired, quota-exceeded, and missing-model Gemini errors with key redaction', () => {
+    const secret = 'AIzaSyLeakTest12345678901234567890';
+    const expired = classifyGeminiError(new Error(`400 API key expired for ${secret}`), secret);
+    assert.equal(expired.code, 'BYOK_KEY_EXPIRED');
+    assert.equal(expired.status, 'expired_key');
+    assert.equal(expired.message.includes(secret), false);
+
+    const invalid = classifyGeminiError(new Error(`401 API_KEY_INVALID ${secret}`), secret);
+    assert.equal(invalid.code, 'BYOK_KEY_INVALID');
+    assert.equal(invalid.status, 'invalid_key');
+    assert.equal(invalid.message.includes(secret), false);
+
+    const quota = classifyGeminiError(new Error(`429 RESOURCE_EXHAUSTED quota exceeded`), secret);
+    assert.equal(quota.code, 'BYOK_QUOTA_EXCEEDED');
+    assert.equal(quota.status, 'quota_exceeded');
+    assert.equal(quota.httpStatus, 429);
+
+    const notFound = classifyGeminiError(new Error('404 NOT_FOUND model missing'), secret);
+    assert.equal(notFound.code, 'BYOK_MODEL_UNAVAILABLE');
+    assert.equal(notFound.httpStatus, 404);
+  });
+
+  it('fails reindex_embeddings background jobs honestly when owner has no BYOK key', async () => {
+    clearMemoryVaultForTests();
+    const prevDemo = process.env.ENABLE_SERVER_GEMINI_DEMO;
+    process.env.ENABLE_SERVER_GEMINI_DEMO = 'false';
+    try {
+      const owner = createUser({
+        email: uniqueEmail('job-owner'),
+        password: 'Password123!',
+        fullName: 'Job Owner',
+        occupation: 'operations',
+      });
+      createdUserIds.push(owner.id);
+      const ws = createWorkspace(owner.id, {
+        name: 'Job Isolation WS',
+        occupation: 'operations',
+        workspaceType: 'personal',
+      });
+      const { source } = createSourceAndQueueJob({
+        userId: owner.id,
+        workspaceId: ws.id,
+        title: 'Pump Check',
+        fileName: 'pump.txt',
+        sourceKind: 'txt',
+        mimeType: 'text/plain',
+        rawText: 'Inspect valve seal pressure every Monday morning before start-up.',
+      });
+      await runPendingJobs(3);
+
+      // Enqueue a reindex_embeddings job owned by this user with NO BYOK key
+      const db = getDb();
+      const job = {
+        id: `job-reindex-${Date.now()}`,
+        workspaceId: ws.id,
+        sourceId: source.id,
+        requestedByUserId: owner.id,
+        jobType: 'reindex_embeddings' as const,
+        status: 'queued' as const,
+        currentStep: 'Queued for embedding reindex',
+        attempts: 0,
+        maxAttempts: 1,
+        cursorPage: 0,
+        totalPages: 1,
+        batchSize: 10,
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      db.jobs.push(job);
+      await runPendingJobs(3);
+
+      const finished = getDb().jobs.find((j) => j.id === job.id);
+      assert.ok(finished);
+      assert.equal(finished.status, 'failed');
+      assert.ok(
+        finished.lastError && finished.lastError.toLowerCase().includes('gemini api key'),
+        `Expected BYOK error message, got: ${finished.lastError}`
+      );
+    } finally {
+      if (prevDemo === undefined) delete process.env.ENABLE_SERVER_GEMINI_DEMO;
+      else process.env.ENABLE_SERVER_GEMINI_DEMO = prevDemo;
+    }
+  });
+});
+
+describe('Knowlix AI — Conversation Thread PDF Export (Unit)', () => {
+  it('generates a valid multi-page PDF buffer with deduplicated verified citations', async () => {
+    const sharedCitation = {
+      index: 1,
+      evidenceId: 'E1',
+      sourceId: 'src-1',
+      sourceTitle: 'Cooling SOP Rev 2',
+      sourceKind: 'pdf' as const,
+      docCategory: 'sop_procedure' as const,
+      versionNumber: 2,
+      pageNumber: 3,
+      sectionRef: 'Section 4.2',
+      sheetName: null,
+      quote: 'Maximum outlet pressure is 3.8 bar during normal operation.',
+      claimText: 'Operating limit is 3.8 bar.',
+      verified: true,
+      precision: 'page_text' as const,
+      bbox: null,
+      startOffset: 0,
+      endOffset: 58,
+      mediaStartSec: null,
+      mediaEndSec: null,
+    };
+
+    const { buffer, citationCount } = await generateThreadPdfReport({
+      title: 'Cooling Loop Pressure Check',
+      workspaceName: 'Apex Line-4 Operations',
+      region: 'Global',
+      authorEmail: 'engineer@knowlix.test',
+      scopeLabel: 'Whole Workspace',
+      messages: [
+        {
+          role: 'user',
+          content: 'What is the maximum outlet pressure limit for Line 4?',
+          mode: 'gemini',
+          modelUsed: null,
+          citations: [],
+          verificationNotes: [],
+          contraryEvidenceCount: 0,
+          weakEvidence: false,
+          aiGeneratedLabel: false,
+          createdAt: '2026-12-25T06:00:00.000Z',
+        },
+        {
+          role: 'assistant',
+          content: 'The maximum outlet pressure is **3.8 bar** under normal operating conditions [1].',
+          mode: 'gemini',
+          modelUsed: 'gemini-helium',
+          citations: [sharedCitation],
+          verificationNotes: ['Verified verbatim quote in Cooling SOP Rev 2 p.3.'],
+          contraryEvidenceCount: 0,
+          weakEvidence: false,
+          aiGeneratedLabel: true,
+          createdAt: '2026-12-25T06:00:05.000Z',
+        },
+        {
+          role: 'assistant',
+          content: 'Confirmed again from the same SOP passage [1].',
+          mode: 'gemini',
+          modelUsed: 'gemini-helium',
+          citations: [sharedCitation],
+          verificationNotes: [],
+          contraryEvidenceCount: 0,
+          weakEvidence: false,
+          aiGeneratedLabel: true,
+          createdAt: '2026-12-25T06:01:00.000Z',
+        },
+      ],
+    });
+
+    assert.equal(buffer.subarray(0, 5).toString('utf8'), '%PDF-');
+    assert.ok(buffer.length > 1500, 'Generated PDF should contain full formatted layout');
+    assert.equal(citationCount, 1, 'Identical citations across messages should be deduplicated');
+  });
+});
+
 // =============================================================================
 // 2. LIVE INTEGRATION TESTS (Honestly skipped if server credentials are absent)
 // =============================================================================
 
 describe('Knowlix AI — Live External Services (Gated)', () => {
-  it('connects to live Gemini API when GEMINI_API_KEY is configured', async (t) => {
+  it('connects to live Gemini API when explicit internal demo mode is enabled', async (t) => {
     if (!isGeminiConfigured()) {
-      t.skip('Skipped: GEMINI_API_KEY is not set in this environment.');
+      t.skip('Skipped: ENABLE_SERVER_GEMINI_DEMO=true and GEMINI_API_KEY are not enabled in this environment.');
       return;
     }
-    const ping = await testGeminiConnection();
+    const credential = await resolveGeminiCredentialForUser('live-test', { allowInternalDemo: true });
+    const ping = await testGeminiConnection(credential);
     assert.equal(ping.ok, true, ping.message);
   });
 

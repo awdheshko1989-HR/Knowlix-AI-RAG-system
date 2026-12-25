@@ -36,13 +36,14 @@ import {
   type ExtractedPage,
 } from './extraction.ts';
 import { createSampleWorkspacePdf } from './exports.ts';
+import { ByokError, resolveGeminiCredentialForUser, type ResolvedGeminiCredential } from './byok.ts';
 import {
   DEFAULT_GEMINI_MODEL,
   EMBEDDING_MODEL,
   EMBEDDING_VERSION,
-  embedText,
+  embedTextWithStatus,
   extractTextWithVision,
-  isGeminiConfigured,
+  formatGeminiError,
   transcribeMediaWithGemini,
 } from './gemini.ts';
 import type { IndexedChunk } from './retrieval.ts';
@@ -419,6 +420,7 @@ function migrateLegacyIfNeeded(raw: Record<string, unknown>): DatabaseShape {
     id: String(j.id),
     workspaceId: String(j.workspaceId || j.caseId),
     sourceId: String(j.sourceId),
+    requestedByUserId: j.requestedByUserId ? String(j.requestedByUserId) : null,
     jobType: (j.jobType as JobRecord['jobType']) || 'ingest',
     status: (j.status as JobRecord['status']) || 'completed',
     currentStep: String(j.currentStep || 'ready'),
@@ -1219,6 +1221,7 @@ export function createSourceAndQueueJob(params: {
     id: crypto.randomUUID(),
     workspaceId: params.workspaceId,
     sourceId: storedSource.id,
+    requestedByUserId: params.userId,
     jobType: params.existingSourceId ? 'reprocess' : params.sourceKind === 'audio' || params.sourceKind === 'video' ? 'transcribe' : 'ingest',
     status: 'queued',
     currentStep: 'queued',
@@ -1305,6 +1308,7 @@ export function queueReprocessJob(
     id: crypto.randomUUID(),
     workspaceId,
     sourceId,
+    requestedByUserId: userId,
     jobType,
     status: 'queued',
     currentStep: 'queued',
@@ -1377,7 +1381,36 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
   source.progressPct = 25;
   persistDb();
 
+  // Strictly resolve Gemini BYOK credential for the job/source/workspace owner (NO server fallback).
+  const ownerWorkspace = db.workspaces.find((w) => w.id === job.workspaceId);
+  const credentialOwnerId = job.requestedByUserId || source.uploadedBy || ownerWorkspace?.ownerId || null;
+  const ownerModel = credentialOwnerId ? getOrCreateSettings(credentialOwnerId).selectedModel : DEFAULT_GEMINI_MODEL;
+
+  let ownerCredential: ResolvedGeminiCredential | null = null;
+  let byokUnavailableReason: string | null = null;
   try {
+    ownerCredential = await resolveGeminiCredentialForUser(credentialOwnerId);
+  } catch (err) {
+    byokUnavailableReason =
+      err instanceof ByokError
+        ? err.message
+        : 'Add your Gemini API key under Settings → AI Provider & API Keys to enable AI processing.';
+  }
+
+  try {
+    // Reindexing requires a live per-owner Gemini key — fail honestly if missing.
+    if (job.jobType === 'reindex_embeddings' && !ownerCredential) {
+      job.status = 'failed';
+      job.currentStep = 'byok_key_required';
+      job.lastError = byokUnavailableReason || 'No Gemini API key configured for this user.';
+      job.updatedAt = new Date().toISOString();
+      source.status = 'ready';
+      source.errorMessage = job.lastError;
+      source.updatedAt = job.updatedAt;
+      persistDb();
+      return;
+    }
+
     let extractedPages: ExtractedPage[] = [];
     const existingPages = db.pages.filter(
       (p) => p.sourceId === source.id && p.versionNumber === source.currentVersion
@@ -1426,9 +1459,10 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
               {
                 field: 'Low native text density',
                 rawText: p.rawText.slice(0, 80) || '(No selectable text layer)',
-                reason: isGeminiConfigured()
+                reason: ownerCredential
                   ? 'Scanned page detected. Review in Source Viewer or correct text manually.'
-                  : 'Scanned page has little selectable text. Connect GEMINI_API_KEY on the server for Vision OCR or enter corrected text manually.',
+                  : byokUnavailableReason ||
+                    'Scanned page has little selectable text. Add your Gemini API key under Settings → AI Provider & API Keys for Vision OCR, or enter corrected text manually.',
                 pageNumber: p.pageNumber,
               },
             ],
@@ -1442,8 +1476,14 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
         source.status = 'ocr_review';
         source.progressPct = 55;
         persistDb();
-        if (isGeminiConfigured()) {
-          const ocr = await extractTextWithVision(buf.toString('base64'), source.mimeType, 1);
+        if (ownerCredential) {
+          const ocr = await extractTextWithVision(
+            ownerCredential,
+            buf.toString('base64'),
+            source.mimeType,
+            1,
+            ownerModel
+          );
           extractedPages = [
             {
               pageNumber: 1,
@@ -1478,10 +1518,11 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
               suppressedNoise: [],
               uncertainSpans: [
                 {
-                  field: 'OCR unavailable',
+                  field: 'OCR unavailable (BYOK key required)',
                   rawText: source.fileName,
                   reason:
-                    'Image uploaded safely, but GEMINI_API_KEY is not configured yet for Vision OCR. Add it on the server and reprocess, or enter text manually.',
+                    byokUnavailableReason ||
+                    'Image uploaded safely, but no Gemini API key is configured for your account. Add your key in Settings → AI Provider & API Keys and reprocess, or enter text manually.',
                   pageNumber: 1,
                 },
               ],
@@ -1497,8 +1538,12 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
         source.status = 'extracting';
         source.progressPct = 55;
         persistDb();
-        if (isGeminiConfigured() && buf.length < 18 * 1024 * 1024) {
-          const segments = await transcribeMediaWithGemini(buf.toString('base64'), source.mimeType);
+        if (ownerCredential && buf.length < 18 * 1024 * 1024) {
+          const segments = await transcribeMediaWithGemini(
+            ownerCredential,
+            buf.toString('base64'),
+            source.mimeType
+          );
           extractedPages = segments.map((seg, i) => ({
             pageNumber: i + 1,
             sheetName: null,
@@ -1534,9 +1579,10 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
                 {
                   field: 'Transcription pending',
                   rawText: source.fileName,
-                  reason: isGeminiConfigured()
+                  reason: ownerCredential
                     ? 'Media exceeds inline transcription size limit; upload a shorter clip or paste a transcript.'
-                    : 'Configure GEMINI_API_KEY on the server to transcribe audio/video with timestamps, or paste the transcript text.',
+                    : byokUnavailableReason ||
+                      'Add your Gemini API key under Settings → AI Provider & API Keys to transcribe audio/video with timestamps, or paste the transcript text.',
                   pageNumber: 1,
                 },
               ],
@@ -1595,7 +1641,7 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
     source.hasUncertainFields = allUncertain.length > 0;
     source.pageCount = extractedPages.length;
 
-    // Semantic & heading-aware chunking + bounded embedding generation
+    // Semantic & heading-aware chunking + bounded embedding generation using owner's BYOK key
     source.status = 'embedding';
     source.progressPct = 75;
     job.currentStep = 'embedding';
@@ -1607,12 +1653,18 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
 
     const shortPrefix = source.id.slice(0, 8);
     let embeddedCount = 0;
+    let embeddingError: string | null = null;
     for (let i = 0; i < drafts.length; i++) {
       const d = drafts[i];
       let vec: number[] | null = null;
-      if (isGeminiConfigured() && embeddedCount < 10) {
-        vec = await embedText(d.cleanedExcerpt);
-        if (vec) embeddedCount += 1;
+      if (ownerCredential && !embeddingError && embeddedCount < 10) {
+        const res = await embedTextWithStatus(ownerCredential, d.cleanedExcerpt);
+        if (res.vector) {
+          vec = res.vector;
+          embeddedCount += 1;
+        } else if (res.errorMessage) {
+          embeddingError = res.errorMessage;
+        }
       }
       db.chunks.push({
         id: crypto.randomUUID(),
@@ -1651,19 +1703,31 @@ export async function executeSingleJob(job: JobRecord): Promise<void> {
     source.embeddingModel = embeddedCount > 0 ? EMBEDDING_MODEL : null;
     source.embeddingVersion = embeddedCount > 0 ? EMBEDDING_VERSION : null;
 
-    // Mark READY only after extraction, chunking, and embedding step complete
+    if (job.jobType === 'reindex_embeddings' && embeddingError && embeddedCount === 0) {
+      job.status = 'failed';
+      job.currentStep = 'embedding_failed';
+      job.lastError = embeddingError.slice(0, 300);
+      job.updatedAt = new Date().toISOString();
+      source.status = 'ready';
+      source.errorMessage = job.lastError;
+      source.updatedAt = job.updatedAt;
+      persistDb();
+      return;
+    }
+
+    // Mark READY after extraction & chunking; preserve honest note if embeddings were skipped due to BYOK
     source.status = 'ready';
     source.progressPct = 100;
-    source.errorMessage = null;
+    source.errorMessage = embeddingError ? embeddingError.slice(0, 300) : null;
     source.updatedAt = new Date().toISOString();
     job.status = 'completed';
     job.currentStep = 'ready';
     job.cursorPage = extractedPages.length;
-    job.lastError = null;
+    job.lastError = embeddingError ? embeddingError.slice(0, 300) : null;
     job.updatedAt = source.updatedAt;
     persistDb();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Processing failed.';
+    const msg = formatGeminiError(err, ownerCredential?.apiKey);
     job.lastError = msg.slice(0, 300);
     job.status = job.attempts >= job.maxAttempts ? 'failed' : 'queued';
     job.currentStep = 'retry_wait';

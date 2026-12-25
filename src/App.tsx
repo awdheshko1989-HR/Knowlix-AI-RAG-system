@@ -7,6 +7,7 @@ import {
   Check,
   Copy,
   CreditCard,
+  FileDown,
   FolderOpen,
   History,
   Layers,
@@ -62,7 +63,7 @@ import { SettingsView } from './components/SettingsView.tsx';
 import { SourceViewer } from './components/SourceViewer.tsx';
 import { SubscriptionUsageView } from './components/SubscriptionUsageView.tsx';
 import { WorkspacesView } from './components/WorkspacesView.tsx';
-import { OCCUPATION_OPTIONS, apiRequest, occupationLabel, setSessionToken } from './lib/api.ts';
+import { ApiError, OCCUPATION_OPTIONS, apiRequest, occupationLabel, setSessionToken } from './lib/api.ts';
 
 type NavView =
   | 'dashboard'
@@ -144,6 +145,9 @@ export default function App() {
   const [language, setLanguage] = useState<LanguageCode>('en');
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [chatErrorCode, setChatErrorCode] = useState<string | null>(null);
+  const [exportingThreadPdf, setExportingThreadPdf] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showNotesForId, setShowNotesForId] = useState<string | null>(null);
   const [saveDialogMsg, setSaveDialogMsg] = useState<ChatMessage | null>(null);
@@ -183,7 +187,6 @@ export default function App() {
     apiRequest<SystemCapabilities>('/api/capabilities')
       .then((caps) => {
         setCapabilities(caps);
-        if (!caps.geminiConfigured) setAnswerMode('local_search');
       })
       .catch(() => setCapabilities(null))
       .finally(() => setAuthChecked(true));
@@ -403,6 +406,8 @@ export default function App() {
     setScopedSourceIds(customSourceIds && customSourceIds.length > 0 ? customSourceIds : undefined);
     setMessages([]);
     setChatError(null);
+    setChatErrorCode(null);
+    setExportNotice(null);
     setActiveView('chat');
     setSidebarOpen(false);
   };
@@ -418,11 +423,49 @@ export default function App() {
     }
   };
 
+  const handleExportThreadPdf = async () => {
+    if (!activeWorkspaceId || !activeThreadId || messages.length === 0 || exportingThreadPdf) return;
+    setExportingThreadPdf(true);
+    setExportNotice(null);
+    try {
+      const res = await apiRequest<{ report: ReportRecord; downloadUrl: string }>(
+        `/api/workspaces/${activeWorkspaceId}/threads/${activeThreadId}/export-pdf`,
+        { method: 'POST' }
+      );
+      const fileRes = await fetch(res.downloadUrl);
+      if (!fileRes.ok) {
+        throw new Error(`Could not download PDF (${fileRes.status}).`);
+      }
+      const blob = await fileRes.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = res.report.fileName || 'knowlix-thread-report.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(blobUrl);
+      setExportNotice({
+        ok: true,
+        message: `Exported PDF report (${res.report.citationCount} citation${res.report.citationCount === 1 ? '' : 's'}) and saved it under AI Tools.`,
+      });
+      await loadWorkspaceData(activeWorkspaceId, threadSearch);
+    } catch (err) {
+      setExportNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to export conversation PDF.',
+      });
+    } finally {
+      setExportingThreadPdf(false);
+    }
+  };
+
   const handleSendMessage = async (overrideText?: string, replaceMessageId?: string) => {
     const text = (overrideText ?? question).trim();
     if (!text || !activeWorkspaceId || sending) return;
     setSending(true);
     setChatError(null);
+    setChatErrorCode(null);
     if (!overrideText) setQuestion('');
 
     try {
@@ -464,6 +507,10 @@ export default function App() {
       setActiveThreadId(threadId);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Unable to send message.');
+      if (err instanceof ApiError && err.data && typeof err.data === 'object' && 'code' in err.data) {
+        const codeVal = (err.data as { code?: unknown }).code;
+        setChatErrorCode(typeof codeVal === 'string' ? codeVal : null);
+      }
       if (!overrideText) setQuestion(text);
     } finally {
       setSending(false);
@@ -1039,17 +1086,51 @@ export default function App() {
                     </select>
                   </div>
 
-                  <select
-                    aria-label="Response language"
-                    value={language}
-                    onChange={(e) => handleChangeLanguageLive(e.target.value as LanguageCode)}
-                    className="glass-sub rounded-full px-3 py-1 text-[12px] font-semibold text-[#26334A] dark:text-[#EEF2FF]"
-                  >
-                    <option value="en" className="bg-white text-[#26334A]">English</option>
-                    <option value="hi" className="bg-white text-[#26334A]">हिन्दी</option>
-                    <option value="hinglish" className="bg-white text-[#26334A]">Hinglish</option>
-                  </select>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!activeThreadId || messages.length === 0 || exportingThreadPdf}
+                      onClick={handleExportThreadPdf}
+                      title="Export current conversation and verified citations as PDF"
+                      className="glass-sub inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-semibold text-[#26334A] dark:text-[#EEF2FF] disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      <FileDown className="h-3.5 w-3.5 text-[#536DFE] dark:text-[#85DDD5]" />
+                      {exportingThreadPdf ? 'Exporting…' : 'Export PDF'}
+                    </button>
+
+                    <select
+                      aria-label="Response language"
+                      value={language}
+                      onChange={(e) => handleChangeLanguageLive(e.target.value as LanguageCode)}
+                      className="glass-sub rounded-full px-3 py-1 text-[12px] font-semibold text-[#26334A] dark:text-[#EEF2FF]"
+                    >
+                      <option value="en" className="bg-white text-[#26334A]">English</option>
+                      <option value="hi" className="bg-white text-[#26334A]">हिन्दी</option>
+                      <option value="hinglish" className="bg-white text-[#26334A]">Hinglish</option>
+                    </select>
+                  </div>
                 </div>
+
+                {exportNotice && (
+                  <div
+                    role="status"
+                    className={`mx-5 mt-3 rounded-2xl border px-4 py-2 text-[12.5px] flex items-center justify-between gap-2 ${
+                      exportNotice.ok
+                        ? 'border-[#85DDD5] bg-[#F0FDFA]/90 dark:bg-[#0C2625]/80 text-[#0F766E] dark:text-[#85DDD5]'
+                        : 'border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/80 text-[#991B1B] dark:text-[#FECACA]'
+                    }`}
+                  >
+                    <span>{exportNotice.message}</span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss notice"
+                      onClick={() => setExportNotice(null)}
+                      className="opacity-70 hover:opacity-100 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Messages Stream */}
                 <div ref={chatScrollRef} className="flex-1 overflow-y-auto pane-scroll px-4 sm:px-7 py-6">
@@ -1206,8 +1287,30 @@ export default function App() {
                 <div className="px-4 sm:px-7 pb-4 pt-2">
                   <div className="max-w-[820px] mx-auto space-y-2">
                     {chatError && (
-                      <div role="alert" className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 px-4 py-2 text-[12.5px] text-[#991B1B] dark:text-[#FECACA]">
-                        {chatError}
+                      <div role="alert" className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2]/90 dark:bg-[#2B1214]/85 px-4 py-2.5 text-[12.5px] text-[#991B1B] dark:text-[#FECACA] flex flex-wrap items-center justify-between gap-2.5">
+                        <span className="flex-1 min-w-[200px]">{chatError}</span>
+                        {chatErrorCode?.startsWith('BYOK_') && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setActiveView('settings')}
+                              className="btn-electric rounded-full px-3.5 py-1 text-[12px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              Open AI Provider &amp; API Keys
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAnswerMode('local_search');
+                                setChatError(null);
+                                setChatErrorCode(null);
+                              }}
+                              className="glass-sub rounded-full px-3 py-1 text-[12px] font-semibold text-[#26334A] dark:text-[#EEF2FF] cursor-pointer whitespace-nowrap"
+                            >
+                              Switch to Local Search
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                     <form

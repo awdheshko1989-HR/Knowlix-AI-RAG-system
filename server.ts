@@ -14,19 +14,38 @@ import type {
   SourceKind,
   SystemCapabilities,
 } from './shared/types.ts';
-import { generateDocxReport, generateMarkdownReport, generatePdfReport } from './server/exports.ts';
+import {
+  generateDocxReport,
+  generateMarkdownReport,
+  generatePdfReport,
+  generateThreadPdfReport,
+} from './server/exports.ts';
 import { SUPPORTED_EXTENSIONS, UNSUPPORTED_FORMAT_NOTICE } from './server/extraction.ts';
+import {
+  ByokError,
+  getByokStorageMode,
+  getUserGeminiKeyStatus,
+  isEncryptionReady,
+  isInternalDemoModeEnabled,
+  removeUserGeminiKey,
+  resolveGeminiCredentialForUser,
+  saveUserGeminiKey,
+  updateUserGeminiKeyStatus,
+  type ResolvedGeminiCredential,
+} from './server/byok.ts';
 import {
   DEFAULT_GEMINI_MODEL,
   EMBEDDING_MODEL,
   EMBEDDING_VERSION,
+  classifyGeminiError,
   discoverModels,
-  embedText,
+  embedTextWithStatus,
   formatGeminiError,
   generateGroundedAnswer,
   generateSuggestedQuestions,
-  isGeminiConfigured,
+  getStaticModelCatalog,
   sanitizeModelChoice,
+  summarizeDocumentWithGemini,
   testGeminiConnection,
   type StructuredClaimOutput,
 } from './server/gemini.ts';
@@ -34,6 +53,7 @@ import { retrieveHybridEvidence, verifyQuoteAgainstExcerpt } from './server/retr
 import {
   checkRateLimit,
   htmlToReadableText,
+  redactSecrets,
   safeLog,
   sanitizeFileName,
   sha256Text,
@@ -200,11 +220,16 @@ function sendError(res: Response, err: unknown, status = 400): void {
 
 app.get('/api/capabilities', (_req, res) => {
   const supabaseConfigured = isSupabaseConfigured();
+  const demoModeEnabled = isInternalDemoModeEnabled();
   const caps: SystemCapabilities = {
     productName: 'Knowlix AI',
     storageMode: supabaseConfigured ? 'supabase' : 'local',
     supabaseConfigured,
-    geminiConfigured: isGeminiConfigured(),
+    geminiConfigured: demoModeEnabled,
+    byokRequired: true,
+    byokEncryptionReady: isEncryptionReady(),
+    byokCredentialStorage: getByokStorageMode(),
+    demoModeEnabled,
     defaultModel: DEFAULT_GEMINI_MODEL,
     embeddingModel: EMBEDDING_MODEL,
     embeddingVersion: EMBEDDING_VERSION,
@@ -217,31 +242,34 @@ app.get('/api/capabilities', (_req, res) => {
   res.json(caps);
 });
 
-app.get('/api/integrations', requireAuth, (_req, res) => {
+app.get('/api/integrations', requireAuth, async (req: AuthRequest, res) => {
   const supabaseOk = isSupabaseConfigured();
-  const geminiOk = isGeminiConfigured();
+  const userSettings = getOrCreateSettings(req.userId!);
+  const keyStatus = await getUserGeminiKeyStatus(req.userId!, userSettings.selectedModel);
   const integrations: IntegrationItem[] = [
     {
       id: 'gemini-ai',
-      name: 'Google Gemini API',
+      name: 'Google Gemini API (BYOK)',
       category: 'ai',
-      status: geminiOk ? 'connected' : 'not_configured',
-      description: 'Powers grounded Q&A, citation checks, vision OCR, transcription, and 768-d semantic embeddings.',
-      detail: geminiOk
-        ? `Server-side key active. Default model: ${DEFAULT_GEMINI_MODEL}. Embeddings: ${EMBEDDING_MODEL} (${EMBEDDING_VERSION}).`
-        : 'GEMINI_API_KEY is not set on the server. Local Keyword Search remains active.',
-      configurationHint: 'Configure GEMINI_API_KEY in your server environment or Secrets panel (never in the browser).',
+      status: keyStatus.configured && keyStatus.status !== 'invalid_key' && keyStatus.status !== 'expired_key'
+        ? 'connected'
+        : 'not_configured',
+      description: 'Each user brings their own Google Gemini API key for grounded Q&A, embeddings, OCR, transcription, and summaries.',
+      detail: keyStatus.configured
+        ? `Personal key saved (${keyStatus.maskedKey}, status: ${keyStatus.status}). Model: ${userSettings.selectedModel}. Embeddings: ${EMBEDDING_MODEL} (${EMBEDDING_VERSION}).`
+        : 'No personal Gemini API key saved for your account yet. Local Keyword Search remains active.',
+      configurationHint: 'Open Account Settings → AI Provider & API Keys to save and test your own Google Gemini API key.',
     },
     {
       id: 'supabase',
       name: 'Supabase (Auth, PostgreSQL, pgvector, Storage)',
       category: 'database',
       status: supabaseOk ? 'connected' : 'not_configured',
-      description: 'Production database, Row-Level Security, pgvector semantic search, email verification, and private file buckets.',
+      description: 'Encrypted credential vault, Row-Level Security, pgvector semantic search, email verification, and private file buckets.',
       detail: supabaseOk
-        ? 'Supabase environment variables are configured on the server.'
-        : 'Running with server-local persistent storage inside .knowlix-data/ until Supabase variables are added.',
-      configurationHint: 'Run SETUP.sql in Supabase SQL Editor and set NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY.',
+        ? 'Supabase environment variables are configured. Encrypted BYOK keys use public.user_ai_credentials.'
+        : 'Workspace records use .knowlix-data/ and BYOK keys use an ephemeral dev-only memory vault until Supabase variables are added.',
+      configurationHint: 'Run SETUP.sql and migrations/002_byok_credentials.sql in Supabase SQL Editor, then configure NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, and BYOK_ENCRYPTION_KEY.',
     },
     {
       id: 'web-import',
@@ -250,16 +278,16 @@ app.get('/api/integrations', requireAuth, (_req, res) => {
       status: 'available',
       description: 'Imports public HTTP/HTTPS web pages and XML sitemaps with snapshot versioning and private-network protection.',
       detail: 'No external account required. Login-protected pages and private network addresses are blocked.',
-      configurationHint: 'Use the Website Sources page inside any workspace to add and approve public URLs.',
+      configurationHint: 'Use the AI Tools → Web Sources page inside any workspace to add and approve public URLs.',
     },
     {
       id: 'report-exports',
-      name: 'Document Report Exporter (PDF / DOCX / MD)',
+      name: 'Document & Thread Report Exporter (PDF / DOCX / MD)',
       category: 'exports',
       status: 'available',
-      description: 'Generates downloadable reports with AI-generated draft notices and verified citation tables.',
+      description: 'Generates downloadable reports and formatted conversation thread PDFs with verified citation tables.',
       detail: 'Short-lived signed download links expire automatically after 15 minutes.',
-      configurationHint: 'Open Reports & Templates inside a workspace to draft and export briefs.',
+      configurationHint: 'Click Export PDF inside any chat thread or open AI Tools to draft and export briefs.',
     },
   ];
   res.json({ integrations });
@@ -398,22 +426,27 @@ app.get('/api/auth/export', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.delete('/api/auth/account', requireAuth, (req: AuthRequest, res) => {
+app.delete('/api/auth/account', requireAuth, async (req: AuthRequest, res) => {
   try {
     const confirmText = String(req.body?.confirmation || '');
     if (confirmText.trim().toUpperCase() !== 'DELETE') {
       res.status(400).json({ error: 'Type DELETE to confirm permanent account deletion.' });
       return;
     }
+    try {
+      await removeUserGeminiKey(req.userId!);
+    } catch {
+      // ensure account deletion completes cleanly even if no key exists
+    }
     deleteUserAccount(req.userId!);
-    res.json({ ok: true, message: 'Your account and owned workspace data have been deleted.' });
+    res.json({ ok: true, message: 'Your account, encrypted AI credentials, and owned workspace data have been deleted.' });
   } catch (err) {
     sendError(res, err, 500);
   }
 });
 
 // =============================================================================
-// Settings & Model Discovery / Connection Testing (No API key input UI)
+// Settings, Per-User BYOK AI Provider Credentials & Model Discovery / Testing
 // =============================================================================
 
 app.get('/api/settings', requireAuth, (req: AuthRequest, res) => {
@@ -451,14 +484,229 @@ app.patch('/api/settings', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.get('/api/models/discover', requireAuth, async (_req, res) => {
-  res.json(await discoverModels());
+app.get('/api/settings/ai-provider', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const userSettings = getOrCreateSettings(req.userId!);
+    const status = await getUserGeminiKeyStatus(req.userId!, userSettings.selectedModel);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.json({ credential: status, models: getStaticModelCatalog() });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
 });
 
-app.post('/api/models/test', requireAuth, async (req: AuthRequest, res) => {
-  const requested = typeof req.body?.model === 'string' ? req.body.model : getOrCreateSettings(req.userId!).selectedModel;
-  res.json(await testGeminiConnection(requested));
-});
+app.put(
+  '/api/settings/ai-provider/key',
+  requireAuth,
+  applyRateLimit('byok_save', 12, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const schema = z.object({
+        apiKey: z.string().min(16).max(256),
+        selectedModel: z.string().optional(),
+        testAfterSave: z.boolean().optional(),
+      });
+      const parsed = schema.parse(req.body);
+      const userSettings = parsed.selectedModel
+        ? updateSettings(req.userId!, { selectedModel: sanitizeModelChoice(parsed.selectedModel) })
+        : getOrCreateSettings(req.userId!);
+
+      let credentialStatus = await saveUserGeminiKey(
+        req.userId!,
+        parsed.apiKey,
+        userSettings.selectedModel
+      );
+
+      logAuditEvent({
+        workspaceId: null,
+        userId: req.userId!,
+        action: credentialStatus.keyVersion > 1 ? 'byok_key_replaced' : 'byok_key_saved',
+        resourceType: 'ai_credential',
+        resourceId: 'gemini',
+        summary: `Saved encrypted Gemini API key (v${credentialStatus.keyVersion}).`,
+      });
+
+      let testResult: { ok: boolean; model: string; latencyMs: number; message: string; status: string } | null = null;
+      if (parsed.testAfterSave) {
+        const resolved = await resolveGeminiCredentialForUser(req.userId!);
+        const ping = await testGeminiConnection(resolved, userSettings.selectedModel);
+        credentialStatus = await updateUserGeminiKeyStatus(
+          req.userId!,
+          {
+            status: ping.ok ? 'connected' : ping.status === 'not_configured' || ping.status === 'untested' ? 'error' : ping.status,
+            lastErrorCode: ping.ok || ping.errorCode === 'UPSTREAM_ERROR' ? null : ping.errorCode || null,
+            lastErrorMessage: ping.ok ? null : ping.message,
+          },
+          userSettings.selectedModel
+        );
+        testResult = {
+          ok: ping.ok,
+          model: ping.model,
+          latencyMs: ping.latencyMs,
+          message: ping.message,
+          status: ping.status,
+        };
+      }
+
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.json({ credential: credentialStatus, testResult });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      sendError(res, err, 400);
+    }
+  }
+);
+
+app.post(
+  '/api/settings/ai-provider/test',
+  requireAuth,
+  applyRateLimit('byok_test', 10, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const userSettings = getOrCreateSettings(req.userId!);
+      const requestedModel =
+        typeof req.body?.model === 'string'
+          ? sanitizeModelChoice(req.body.model)
+          : userSettings.selectedModel;
+
+      const resolved = await resolveGeminiCredentialForUser(req.userId!);
+      const ping = await testGeminiConnection(resolved, requestedModel);
+
+      const updatedStatus =
+        resolved.source === 'user_byok'
+          ? await updateUserGeminiKeyStatus(
+              req.userId!,
+              {
+                status: ping.ok
+                  ? 'connected'
+                  : ping.status === 'not_configured' || ping.status === 'untested'
+                  ? 'error'
+                  : ping.status,
+                lastErrorCode:
+                  ping.ok || ping.errorCode === 'UPSTREAM_ERROR' ? null : ping.errorCode || null,
+                lastErrorMessage: ping.ok ? null : ping.message,
+              },
+              userSettings.selectedModel
+            )
+          : await getUserGeminiKeyStatus(req.userId!, userSettings.selectedModel);
+
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.json({ ...ping, credential: updatedStatus });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({
+          ok: false,
+          code: err.code,
+          status: 'not_configured',
+          message: err.message,
+          error: err.message,
+        });
+        return;
+      }
+      sendError(res, err, 400);
+    }
+  }
+);
+
+app.delete(
+  '/api/settings/ai-provider/key',
+  requireAuth,
+  applyRateLimit('byok_delete', 10, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      await removeUserGeminiKey(req.userId!);
+      logAuditEvent({
+        workspaceId: null,
+        userId: req.userId!,
+        action: 'byok_key_removed',
+        resourceType: 'ai_credential',
+        resourceId: 'gemini',
+        summary: 'Removed encrypted Gemini API key.',
+      });
+      const userSettings = getOrCreateSettings(req.userId!);
+      const credential = await getUserGeminiKeyStatus(req.userId!, userSettings.selectedModel);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.json({ ok: true, credential });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.get(
+  '/api/models/discover',
+  requireAuth,
+  applyRateLimit('byok_discover', 10, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const credential = await resolveGeminiCredentialForUser(req.userId!);
+      const result = await discoverModels(credential);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.json({
+          connected: false,
+          models: getStaticModelCatalog(),
+          errorCode: err.code,
+          note: err.message,
+        });
+        return;
+      }
+      sendError(res, err, 400);
+    }
+  }
+);
+
+app.post(
+  '/api/models/test',
+  requireAuth,
+  applyRateLimit('byok_test', 10, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const userSettings = getOrCreateSettings(req.userId!);
+      const requested =
+        typeof req.body?.model === 'string'
+          ? sanitizeModelChoice(req.body.model)
+          : userSettings.selectedModel;
+      const credential = await resolveGeminiCredentialForUser(req.userId!);
+      const ping = await testGeminiConnection(credential, requested);
+      if (credential.source === 'user_byok') {
+        await updateUserGeminiKeyStatus(
+          req.userId!,
+          {
+            status: ping.ok
+              ? 'connected'
+              : ping.status === 'not_configured' || ping.status === 'untested'
+              ? 'error'
+              : ping.status,
+            lastErrorCode: ping.ok || ping.errorCode === 'UPSTREAM_ERROR' ? null : ping.errorCode || null,
+            lastErrorMessage: ping.ok ? null : ping.message,
+          },
+          userSettings.selectedModel
+        );
+      }
+      res.json(ping);
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({
+          ok: false,
+          code: err.code,
+          status: 'not_configured',
+          message: err.message,
+        });
+        return;
+      }
+      sendError(res, err, 400);
+    }
+  }
+);
 
 // =============================================================================
 // Multi-Occupation Workspaces, Dashboard & RBAC Member Sharing
@@ -811,6 +1059,45 @@ app.get('/api/workspaces/:workspaceId/sources/:sourceId/pages', requireAuth, (re
     sendError(res, err);
   }
 });
+
+app.post(
+  '/api/workspaces/:workspaceId/sources/:sourceId/summarize',
+  requireAuth,
+  applyRateLimit('summarize', 15, 60_000),
+  async (req: AuthRequest, res) => {
+    try {
+      const workspaceId = String(req.params.workspaceId);
+      const sourceId = String(req.params.sourceId);
+      const source = getWorkspaceSource(workspaceId, sourceId, req.userId!);
+      const userSettings = getOrCreateSettings(req.userId!);
+      const credential = await resolveGeminiCredentialForUser(req.userId!);
+      const text = getDb()
+        .pages.filter((p) => p.sourceId === source.id && p.versionNumber === source.currentVersion)
+        .sort((a, b) => a.pageNumber - b.pageNumber)
+        .map((p) => p.cleanedText)
+        .join('\n\n');
+      if (!text.trim()) {
+        res.status(400).json({ error: 'This source has no extracted text to summarize yet.' });
+        return;
+      }
+      const language = (req.body?.language as LanguageCode) || userSettings.preferredLanguage || 'en';
+      const summary = await summarizeDocumentWithGemini(credential, {
+        title: source.title,
+        text,
+        language,
+        model: userSettings.selectedModel,
+      });
+      res.json({ summary, modelUsed: userSettings.selectedModel });
+    } catch (err) {
+      if (err instanceof ByokError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      const classified = classifyGeminiError(err);
+      res.status(classified.httpStatus).json({ error: classified.message, code: classified.code });
+    }
+  }
+);
 
 app.patch('/api/workspaces/:workspaceId/sources/:sourceId/pages/:pageNumber', requireAuth, (req: AuthRequest, res) => {
   try {
@@ -1244,7 +1531,8 @@ app.get('/api/workspaces/:workspaceId/suggestions', requireAuth, async (req: Aut
     const workspaceId = String(req.params.workspaceId);
     const ws = requireWorkspaceMember(workspaceId, req.userId!);
     const sources = listWorkspaceSources(workspaceId, req.userId!).filter((s) => s.status === 'ready' && s.isSelected);
-    const lang = (String(req.query.language || getOrCreateSettings(req.userId!).preferredLanguage) as LanguageCode) || 'en';
+    const userSettings = getOrCreateSettings(req.userId!);
+    const lang = (String(req.query.language || userSettings.preferredLanguage) as LanguageCode) || 'en';
 
     const fallback: string[] = [];
     if (sources.some((s) => s.tags.includes('contradiction') || s.approvalStatus === 'draft')) {
@@ -1260,14 +1548,21 @@ app.get('/api/workspaces/:workspaceId/suggestions', requireAuth, async (req: Aut
       fallback.push('Give me an executive summary, open gaps, and action items in a structured table.');
     }
 
-    const aiSuggestions = isGeminiConfigured()
-      ? await generateSuggestedQuestions(
-          ws.name,
-          ws.occupation,
-          sources.map((s) => `${s.title} (${s.docCategory}, status=${s.approvalStatus}, tags=${s.tags.join(',')})`),
-          lang
-        )
-      : [];
+    let aiSuggestions: string[] = [];
+    try {
+      const credential = await resolveGeminiCredentialForUser(req.userId!);
+      aiSuggestions = await generateSuggestedQuestions(
+        credential,
+        ws.name,
+        ws.occupation,
+        sources.map((s) => `${s.title} (${s.docCategory}, status=${s.approvalStatus}, tags=${s.tags.join(',')})`),
+        lang,
+        userSettings.selectedModel
+      );
+    } catch {
+      // No BYOK key configured yet — gracefully show deterministic workspace prompts without touching any server key.
+      aiSuggestions = [];
+    }
 
     res.json({
       questions: (aiSuggestions.length >= 2 ? aiSuggestions : fallback).slice(0, 4),
@@ -1369,7 +1664,30 @@ app.post(
         return src && ch.versionNumber === src.currentVersion;
       });
 
-      const queryEmbedding = parsed.mode === 'gemini' && isGeminiConfigured() ? await embedText(parsed.question) : null;
+      // Resolve caller's own BYOK credential strictly before calling embeddings or Gemini.
+      let userCredential: ResolvedGeminiCredential | null = null;
+      if (parsed.mode === 'gemini') {
+        try {
+          userCredential = await resolveGeminiCredentialForUser(req.userId!);
+        } catch (err) {
+          const code = err instanceof ByokError ? err.code : 'BYOK_KEY_REQUIRED';
+          const status = err instanceof ByokError ? err.statusCode : 428;
+          res.status(status).json({
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Add your Google Gemini API key under Settings → AI Provider & API Keys to ask AI questions.',
+            code,
+            userMessage: userMsg,
+          });
+          return;
+        }
+      }
+
+      const queryEmbedding =
+        parsed.mode === 'gemini' && userCredential
+          ? (await embedTextWithStatus(userCredential, parsed.question)).vector
+          : null;
       const retrieval = retrieveHybridEvidence({
         chunks: activeChunks,
         query: parsed.question,
@@ -1460,10 +1778,12 @@ app.post(
         return;
       }
 
-      // MODE B: Grounded Gemini Answer with strict server-side citation verification
-      if (!isGeminiConfigured()) {
-        res.status(503).json({
-          error: 'AI answers are unavailable because GEMINI_API_KEY is not configured on the server. Switch to Local Search to query indexed passages directly.',
+      // MODE B: Grounded Gemini Answer with strict per-user BYOK & server-side citation verification
+      if (!userCredential) {
+        res.status(428).json({
+          error:
+            'No Google Gemini API key is configured for your account. Open Settings → AI Provider & API Keys to add your key, or switch to Local Search.',
+          code: 'BYOK_KEY_REQUIRED',
           userMessage: userMsg,
         });
         return;
@@ -1485,7 +1805,7 @@ app.post(
 
       let output: StructuredClaimOutput;
       try {
-        output = await generateGroundedAnswer({
+        output = await generateGroundedAnswer(userCredential, {
           question: parsed.question,
           language: lang,
           workspaceName: ws.name,
@@ -1496,8 +1816,26 @@ app.post(
           model: userSettings.selectedModel,
         });
       } catch (err) {
-        res.status(502).json({
-          error: formatGeminiError(err),
+        const classified = classifyGeminiError(err, userCredential.apiKey);
+        if (
+          userCredential.source === 'user_byok' &&
+          (classified.status === 'invalid_key' ||
+            classified.status === 'expired_key' ||
+            classified.status === 'quota_exceeded')
+        ) {
+          await updateUserGeminiKeyStatus(
+            req.userId!,
+            {
+              status: classified.status,
+              lastErrorCode: classified.code === 'UPSTREAM_ERROR' ? null : classified.code,
+              lastErrorMessage: classified.message,
+            },
+            userSettings.selectedModel
+          );
+        }
+        res.status(classified.httpStatus).json({
+          error: classified.message,
+          code: classified.code,
           userMessage: userMsg,
         });
         return;
@@ -1560,7 +1898,7 @@ app.post(
       let check = verifyOutput(output);
       if (check.rejectedReasons.length > 0 && candidates.length > 0) {
         try {
-          const retried = await generateGroundedAnswer({
+          const retried = await generateGroundedAnswer(userCredential, {
             question: parsed.question,
             language: lang,
             workspaceName: ws.name,
@@ -1910,13 +2248,89 @@ app.post('/api/workspaces/:workspaceId/reports', requireAuth, async (req: AuthRe
   }
 });
 
-// Error handler
+app.post('/api/workspaces/:workspaceId/threads/:threadId/export-pdf', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceId = String(req.params.workspaceId);
+    const threadId = String(req.params.threadId);
+    const ws = requireWorkspaceMember(workspaceId, req.userId!);
+    const user = findUserById(req.userId!)!;
+    const db = getDb();
+    const thread = db.threads.find(
+      (t) => t.id === threadId && t.workspaceId === workspaceId && t.userId === req.userId!
+    );
+    if (!thread) {
+      res.status(404).json({ error: 'Chat thread not found.' });
+      return;
+    }
+    const messages = db.messages
+      .filter((m) => m.threadId === threadId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (messages.length === 0) {
+      res.status(400).json({ error: 'This conversation has no messages to export yet.' });
+      return;
+    }
+
+    const scopeLabel =
+      thread.scopeMode === 'whole_workspace'
+        ? 'Whole Workspace'
+        : `${thread.selectedSourceIds.length} Selected Source${thread.selectedSourceIds.length === 1 ? '' : 's'}`;
+
+    const { buffer, citationCount } = await generateThreadPdfReport({
+      title: thread.title,
+      workspaceName: ws.name,
+      region: ws.region,
+      authorEmail: user.email,
+      scopeLabel,
+      messages,
+    });
+
+    const reportId = crypto.randomUUID();
+    const fileName = `${sanitizeFileName(thread.title || 'knowlix-thread')}-report.pdf`;
+    const relPath = writeExportBinary(workspaceId, reportId, fileName, buffer);
+    const stored = {
+      id: reportId,
+      workspaceId,
+      userId: req.userId!,
+      title: `${thread.title} (Thread PDF)`,
+      reportType: 'conversation_thread',
+      format: 'pdf' as const,
+      fileName,
+      storageRelPath: relPath,
+      citationCount,
+      aiGenerated: messages.some((m) => m.aiGeneratedLabel),
+      createdAt: new Date().toISOString(),
+    };
+    db.reports.push(stored);
+    logAuditEvent({
+      workspaceId,
+      userId: req.userId!,
+      action: 'thread_pdf_exported',
+      resourceType: 'report',
+      resourceId: reportId,
+      summary: `Exported conversation thread PDF (${messages.length} messages, ${citationCount} citations).`,
+    });
+    persistDb();
+
+    const downloadToken = signToken(
+      { purpose: 'file_download', sub: req.userId!, workspaceId, reportId, kind: 'report' },
+      60 * 15
+    );
+    res.status(201).json({
+      report: { ...stored, downloadToken },
+      downloadUrl: `/api/files/${downloadToken}`,
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+// Error handler (always redact accidental secrets from error responses)
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   if (err && 'code' in err && (err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
     res.status(400).json({ error: 'Uploaded file exceeds the 25 MB limit.' });
     return;
   }
-  res.status(400).json({ error: err?.message || 'Unexpected request error.' });
+  res.status(400).json({ error: redactSecrets(err?.message || 'Unexpected request error.') });
 });
 
 // =============================================================================

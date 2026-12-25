@@ -213,6 +213,327 @@ export async function generatePdfReport(params: {
   return Buffer.from(bytes);
 }
 
+export interface ThreadPdfMessageInput {
+  role: 'user' | 'assistant';
+  content: string;
+  mode: 'gemini' | 'local_search';
+  modelUsed: string | null;
+  createdAt: string;
+  citations: CitationItem[];
+  verificationNotes: string[];
+  weakEvidence: boolean;
+  contraryEvidenceCount: number;
+  aiGeneratedLabel: boolean;
+}
+
+/**
+ * Exports a full Knowlix AI conversation thread and deduplicated verified citations
+ * as a structured, multi-page A4 PDF report with page numbers.
+ */
+export async function generateThreadPdfReport(params: {
+  title: string;
+  workspaceName: string;
+  region: string;
+  authorEmail: string;
+  scopeLabel: string;
+  messages: ThreadPdfMessageInput[];
+}): Promise<{ buffer: Buffer; citationCount: number }> {
+  const pdf = await PDFDocument.create();
+  const fontBody = await pdf.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const fontItalic = await pdf.embedFont(StandardFonts.HelveticaOblique);
+
+  const navy = rgb(0.15, 0.2, 0.29); // #26334A
+  const electric = rgb(0.325, 0.427, 0.996); // #536DFE
+  const userTint = rgb(0.925, 0.945, 1.0);
+  const assistantTint = rgb(0.969, 0.976, 0.992);
+  const warnTint = rgb(1.0, 0.973, 0.902);
+  const warnBorder = rgb(0.92, 0.65, 0.14);
+  const ink = rgb(0.14, 0.19, 0.27);
+  const muted = rgb(0.38, 0.44, 0.53);
+  const teal = rgb(0.06, 0.46, 0.43);
+
+  const PAGE_W = 595.28;
+  const PAGE_H = 841.89;
+  const MARGIN_X = 44;
+  const CONTENT_W = PAGE_W - MARGIN_X * 2;
+  const BOTTOM_SAFE = 52;
+
+  const pages = [];
+  let page = pdf.addPage([PAGE_W, PAGE_H]);
+  pages.push(page);
+  let y = PAGE_H - 96;
+
+  const drawHeaderBand = (p: typeof page, isFirst: boolean) => {
+    const bandH = isFirst ? 56 : 30;
+    p.drawRectangle({ x: 0, y: PAGE_H - bandH, width: PAGE_W, height: bandH, color: navy });
+    p.drawRectangle({ x: 0, y: PAGE_H - bandH - 3, width: PAGE_W, height: 3, color: electric });
+    p.drawText('KNOWLIX AI  |  CONVERSATION THREAD REPORT', {
+      x: MARGIN_X,
+      y: PAGE_H - (isFirst ? 26 : 19),
+      size: isFirst ? 9 : 7.5,
+      font: fontBold,
+      color: rgb(0.94, 0.96, 1),
+    });
+    if (isFirst) {
+      p.drawText('AI-GENERATED DRAFT  -  VERIFY AGAINST APPROVED SOURCES', {
+        x: MARGIN_X,
+        y: PAGE_H - 42,
+        size: 7.5,
+        font: fontBody,
+        color: rgb(0.75, 0.82, 0.96),
+      });
+    }
+  };
+
+  const addPage = () => {
+    page = pdf.addPage([PAGE_W, PAGE_H]);
+    pages.push(page);
+    drawHeaderBand(page, false);
+    y = PAGE_H - 58;
+  };
+
+  const ensureSpace = (needed: number) => {
+    if (y - needed < BOTTOM_SAFE) addPage();
+  };
+
+  drawHeaderBand(page, true);
+
+  // Title & Metadata block
+  const titleLines = wrapLines(sanitizePdfText(params.title || 'Conversation Report'), 52);
+  for (const tl of titleLines.slice(0, 2)) {
+    page.drawText(tl, { x: MARGIN_X, y, size: 17, font: fontBold, color: navy });
+    y -= 21;
+  }
+  y -= 4;
+
+  const metaLines = [
+    `Workspace: ${params.workspaceName}  |  Region: ${params.region}`,
+    `Scope: ${params.scopeLabel}  |  Exported: ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`,
+    `Prepared for: ${params.authorEmail}  |  Messages: ${params.messages.length}`,
+  ];
+  for (const ml of metaLines) {
+    page.drawText(sanitizePdfText(ml), { x: MARGIN_X, y, size: 8.5, font: fontBody, color: muted });
+    y -= 12.5;
+  }
+  y -= 8;
+  page.drawLine({ start: { x: MARGIN_X, y }, end: { x: PAGE_W - MARGIN_X, y }, thickness: 0.9, color: electric });
+  y -= 20;
+
+  // Deduplicate citations globally across the thread with stable reference numbers [R1], [R2], ...
+  const allCitations: Array<CitationItem & { reportRef: number }> = [];
+  const citKeyToRef = new Map<string, number>();
+
+  for (const msg of params.messages) {
+    for (const c of msg.citations || []) {
+      const key = `${c.sourceId}|${c.versionNumber}|${c.pageNumber}|${c.quote.slice(0, 80)}`;
+      if (!citKeyToRef.has(key)) {
+        const refNum = allCitations.length + 1;
+        citKeyToRef.set(key, refNum);
+        allCitations.push({ ...c, reportRef: refNum });
+      }
+    }
+  }
+
+  // Render conversation turns
+  for (let i = 0; i < params.messages.length; i++) {
+    const msg = params.messages[i];
+    const isUser = msg.role === 'user';
+    const cleanText = sanitizePdfText(
+      msg.content
+        .replace(/^#{1,4}\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .replace(/`/g, '')
+    );
+    const bodyLines = wrapLines(cleanText, isUser ? 82 : 84);
+    const timeLabel = msg.createdAt ? msg.createdAt.slice(0, 16).replace('T', ' ') : '';
+    const roleLabel = isUser
+      ? `USER QUESTION  ${timeLabel ? `· ${timeLabel}` : ''}`
+      : msg.aiGeneratedLabel
+      ? `KNOWLIX AI (${msg.modelUsed || 'Gemini'})  ${timeLabel ? `· ${timeLabel}` : ''}`
+      : `LOCAL KEYWORD SEARCH (No AI)  ${timeLabel ? `· ${timeLabel}` : ''}`;
+
+    const refBadges = (msg.citations || [])
+      .map((c) => {
+        const key = `${c.sourceId}|${c.versionNumber}|${c.pageNumber}|${c.quote.slice(0, 80)}`;
+        return citKeyToRef.get(key);
+      })
+      .filter((n): n is number => typeof n === 'number');
+    const uniqueRefs = Array.from(new Set(refBadges));
+
+    // Estimate first chunk height so we avoid orphan headers
+    ensureSpace(58);
+
+    // Draw role banner
+    page.drawRectangle({
+      x: MARGIN_X,
+      y: y - 15,
+      width: CONTENT_W,
+      height: 18,
+      color: isUser ? userTint : assistantTint,
+    });
+    page.drawRectangle({
+      x: MARGIN_X,
+      y: y - 15,
+      width: 3.5,
+      height: 18,
+      color: isUser ? electric : teal,
+    });
+    page.drawText(sanitizePdfText(roleLabel), {
+      x: MARGIN_X + 10,
+      y: y - 10,
+      size: 7.8,
+      font: fontBold,
+      color: isUser ? electric : navy,
+    });
+    y -= 26;
+
+    // Optional warning strip for weak/conflicting evidence
+    if (!isUser && (msg.weakEvidence || msg.contraryEvidenceCount > 0)) {
+      ensureSpace(22);
+      page.drawRectangle({
+        x: MARGIN_X + 8,
+        y: y - 12,
+        width: CONTENT_W - 16,
+        height: 16,
+        color: warnTint,
+        borderColor: warnBorder,
+        borderWidth: 0.5,
+      });
+      const warnMsg = msg.weakEvidence
+        ? 'Note: Limited direct evidence in active search scope — verify manually.'
+        : `Note: Competing or conflicting evidence flagged (${msg.contraryEvidenceCount} item${msg.contraryEvidenceCount === 1 ? '' : 's'}).`;
+      page.drawText(sanitizePdfText(warnMsg), {
+        x: MARGIN_X + 14,
+        y: y - 7.5,
+        size: 7.5,
+        font: fontItalic,
+        color: rgb(0.55, 0.3, 0.04),
+      });
+      y -= 22;
+    }
+
+    // Body text lines
+    for (const line of bodyLines) {
+      ensureSpace(14);
+      if (line === '') {
+        y -= 6;
+        continue;
+      }
+      page.drawText(line, {
+        x: MARGIN_X + 10,
+        y,
+        size: 9.5,
+        font: fontBody,
+        color: ink,
+      });
+      y -= 13.5;
+    }
+
+    if (!isUser && uniqueRefs.length > 0) {
+      ensureSpace(16);
+      y -= 2;
+      page.drawText(
+        sanitizePdfText(`Citations referenced in appendix: ${uniqueRefs.map((n) => `[R${n}]`).join(', ')}`),
+        { x: MARGIN_X + 10, y, size: 8, font: fontItalic, color: electric }
+      );
+      y -= 12;
+    }
+
+    y -= 12;
+  }
+
+  // Verified Citations Appendix
+  ensureSpace(58);
+  y -= 6;
+  page.drawLine({ start: { x: MARGIN_X, y }, end: { x: PAGE_W - MARGIN_X, y }, thickness: 1, color: electric });
+  y -= 19;
+  page.drawText(`Verified Citations Appendix (${allCitations.length})`, {
+    x: MARGIN_X,
+    y,
+    size: 13,
+    font: fontBold,
+    color: navy,
+  });
+  y -= 18;
+
+  if (allCitations.length === 0) {
+    page.drawText('No verified citations were attached to this conversation.', {
+      x: MARGIN_X,
+      y,
+      size: 9,
+      font: fontItalic,
+      color: muted,
+    });
+    y -= 16;
+  } else {
+    for (const c of allCitations) {
+      const location = c.sheetName
+        ? `Sheet ${c.sheetName}`
+        : c.mediaStartSec !== null
+        ? `Timestamp ${Math.floor(c.mediaStartSec / 60)}:${String(Math.floor(c.mediaStartSec % 60)).padStart(2, '0')}`
+        : `Page ${c.pageNumber}${c.sectionRef ? ` - ${c.sectionRef}` : ''}`;
+      const header = sanitizePdfText(
+        `[R${c.reportRef}] ${c.sourceTitle}  |  ${location}  |  ${c.verified ? 'Verified' : 'Unverified'}`
+      );
+      const quoteLines = wrapLines(sanitizePdfText(`"${c.quote}"`), 84).slice(0, 5);
+
+      ensureSpace(24 + quoteLines.length * 12);
+      page.drawText(header.slice(0, 96), {
+        x: MARGIN_X,
+        y,
+        size: 9,
+        font: fontBold,
+        color: navy,
+      });
+      y -= 13;
+      for (const ql of quoteLines) {
+        ensureSpace(12);
+        page.drawText(ql, {
+          x: MARGIN_X + 14,
+          y,
+          size: 8.5,
+          font: fontItalic,
+          color: muted,
+        });
+        y -= 11.5;
+      }
+      y -= 8;
+    }
+  }
+
+  // Disclaimer box
+  ensureSpace(34);
+  page.drawLine({
+    start: { x: MARGIN_X, y },
+    end: { x: PAGE_W - MARGIN_X, y },
+    thickness: 0.4,
+    color: rgb(0.76, 0.81, 0.88),
+  });
+  y -= 13;
+  page.drawText(
+    'Notice: Generated by Knowlix AI solely from authorized workspace materials. Not certified professional advice. Verify critical values against approved originals.',
+    { x: MARGIN_X, y, size: 7.2, font: fontBody, color: muted }
+  );
+
+  // Page numbering footer across all pages
+  const totalPages = pages.length;
+  for (let idx = 0; idx < totalPages; idx++) {
+    pages[idx].drawText(`Knowlix AI  |  Page ${idx + 1} of ${totalPages}`, {
+      x: PAGE_W / 2 - 48,
+      y: 26,
+      size: 7.5,
+      font: fontBody,
+      color: muted,
+    });
+  }
+
+  return {
+    buffer: Buffer.from(await pdf.save()),
+    citationCount: allCitations.length,
+  };
+}
+
 export async function generateDocxReport(params: {
   title: string;
   workspaceName: string;

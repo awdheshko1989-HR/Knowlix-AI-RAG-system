@@ -358,6 +358,7 @@ export interface JobRecord {
   id: string;
   workspaceId: string;
   sourceId: string;
+  requestedByUserId?: string | null;
   jobType: 'ingest' | 'reprocess' | 'reindex_embeddings' | 'web_refresh' | 'transcribe';
   status: 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   currentStep: string;
@@ -406,11 +407,53 @@ export interface DashboardSummary {
   recentSources: SourceRecord[];
 }
 
+export type AiProviderId = 'gemini';
+
+export type ByokConnectionStatus =
+  | 'not_configured'
+  | 'connected'
+  | 'untested'
+  | 'invalid_key'
+  | 'expired_key'
+  | 'quota_exceeded'
+  | 'error';
+
+export type ByokStorageMode = 'supabase_encrypted' | 'memory_ephemeral' | 'unavailable';
+
+export type ByokErrorCode =
+  | 'BYOK_KEY_REQUIRED'
+  | 'BYOK_ENCRYPTION_KEY_MISSING'
+  | 'BYOK_KEY_INVALID'
+  | 'BYOK_KEY_EXPIRED'
+  | 'BYOK_QUOTA_EXCEEDED'
+  | 'BYOK_MODEL_UNAVAILABLE'
+  | 'BYOK_STORAGE_UNAVAILABLE';
+
+export interface ByokCredentialStatus {
+  provider: AiProviderId;
+  configured: boolean;
+  status: ByokConnectionStatus;
+  maskedKey: string | null;
+  selectedModel: string;
+  storageMode: ByokStorageMode;
+  encryptionReady: boolean;
+  demoModeEnabled: boolean;
+  keyVersion: number;
+  lastTestedAt: string | null;
+  lastErrorCode: ByokErrorCode | null;
+  lastErrorMessage: string | null;
+  updatedAt: string | null;
+}
+
 export interface SystemCapabilities {
   productName: 'Knowlix AI';
   storageMode: 'supabase' | 'local';
   supabaseConfigured: boolean;
   geminiConfigured: boolean;
+  byokRequired: boolean;
+  byokEncryptionReady: boolean;
+  byokCredentialStorage: ByokStorageMode;
+  demoModeEnabled: boolean;
   defaultModel: string;
   embeddingModel: string;
   embeddingVersion: string;

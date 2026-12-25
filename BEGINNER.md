@@ -19,7 +19,7 @@ Knowlix AI uses real **Retrieval-Augmented Generation (RAG)**:
 
 ---
 
-## 2. The 4 Environment Variables (`.env.example`)
+## 2. Environment Variables (`.env.example`)
 
 Configure these inside your hosting provider's **Environment Variables / Secrets** panel (or a local `.env` file that you never commit to Git):
 
@@ -28,10 +28,17 @@ Configure these inside your hosting provider's **Environment Variables / Secrets
 | `NEXT_PUBLIC_SUPABASE_URL` | Browser + Server | Your Supabase project URL (e.g. `https://xxxx.supabase.co`). |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Browser + Server | Your Supabase public anon/publishable key. |
 | `SUPABASE_SECRET_KEY` | **Server ONLY** | Your privileged Supabase service-role key. Never expose this in frontend code. |
-| `GEMINI_API_KEY` | **Server ONLY** | Your Google AI / Gemini API key used by the Express server for Q&A, OCR, transcription, and embeddings. |
+| `BYOK_ENCRYPTION_KEY` | **Server ONLY** | 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt customer Gemini API keys at rest. |
+| `ENABLE_SERVER_GEMINI_DEMO` | **Server ONLY** | Keep set to `false`. Customer requests never silently fall back to the server's `GEMINI_API_KEY`. |
+| `GEMINI_API_KEY` | **Server ONLY** | Optional internal/demo-only key. Never used as a fallback for authenticated customers. |
 
 Optional server-only variable:
 - `SESSION_SECRET`: Random 32+ character string used to sign session and expiring file links (recommended for production).
+
+To generate a strong `BYOK_ENCRYPTION_KEY` locally:
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
 
 ---
 
@@ -54,16 +61,18 @@ Until Supabase environment variables are configured, Knowlix AI stores data loca
 To prepare your Supabase project for production:
 1. Create a free or paid project at [supabase.com](https://supabase.com).
 2. Open the **SQL Editor** inside your Supabase dashboard.
-3. Paste the entire contents of `SETUP.sql` from this repository and click **Run**. It is **idempotent** (safe to run more than once).
+3. Paste the entire contents of `SETUP.sql` from this repository and click **Run**. (For an existing database created before BYOK was added, run `migrations/002_byok_credentials.sql` instead — both scripts are **idempotent**.)
 4. This sets up:
    - PostgreSQL extensions (`pgcrypto`, `vector`, `pg_trgm`)
-   - All 20 tables with **Row Level Security (RLS)** enabled
+   - All core tables with **Row Level Security (RLS)** enabled
+   - Private `public.user_ai_credentials` table storing AES-256-GCM encrypted customer Gemini keys (clients cannot read ciphertext columns) plus safe status-only view `public.user_ai_credential_status`
+   - `requested_by_user_id` on `public.ingestion_jobs` so background jobs always resolve the requesting owner's key
    - `source_chunks` with `vector(768)` embeddings + HNSW index + full-text GIN index
    - `match_workspace_chunks` hybrid search function
    - Private storage buckets: `workspace-originals` and `workspace-exports`
-5. Copy your URL and keys into your hosting provider's Secrets panel (never into chat).
+5. Copy your URL and keys (including `BYOK_ENCRYPTION_KEY`) into your hosting provider's Secrets panel (never into chat).
 
-> **Honest status note:** While `SETUP.sql` provisions the full Supabase PostgreSQL, pgvector, RLS, and private Storage architecture and the server detects Supabase environment variables, the current runtime server adapter in `server/store.ts` still reads/writes `.knowlix-data/store.json`. Before launching publicly to multi-user production traffic, wire a live Supabase query adapter into `server/store.ts` (replacing the file-backed store) and enable Supabase email confirmation/SMTP in the Supabase Auth dashboard.
+> **Honest status note:** Encrypted BYOK credentials already have a live Supabase repository adapter (`server/byok.ts` reading/writing `public.user_ai_credentials` when Supabase env vars are configured, and using an ephemeral dev-only memory vault otherwise so customer keys are **never** written to `.knowlix-data/store.json`). Workspaces, sources, chunks, jobs, chats, and reports still persist in `.knowlix-data/store.json` until you approve migrating `server/store.ts` to live Supabase queries.
 
 ---
 
@@ -76,13 +85,18 @@ To prepare your Supabase project for production:
 
 ---
 
-## 6. Safe Key Rotation
+## 6. Bring Your Own Key (BYOK) & Safe Key Rotation
 
-If you suspect a key was leaked or want to rotate keys on a schedule:
-1. Generate a **new** `GEMINI_API_KEY` (or Supabase secret key) in your provider console.
-2. Update the value in your hosting provider's **Environment Variables / Secrets** panel.
-3. Restart or redeploy the app and click **Test Connection** inside **Settings → AI Model Selection**.
-4. Revoke/delete the **old** key only after the new one succeeds.
+Each Knowlix AI user enters their own Google Gemini API key under **Account Settings → AI Provider & API Keys**:
+- Customer A uses Customer A's key; Customer B uses Customer B's key.
+- Keys cover chat, embeddings, PDF/image OCR, audio/video transcription, suggested questions, document summaries, indexing/reindexing, background jobs, model discovery, and connection testing.
+- Customer requests **never** fall back silently to the server's `GEMINI_API_KEY`.
+- Click **Export PDF** inside any chat thread header to download a formatted multi-page PDF report with verified citations and page numbers (also archived under **AI Tools**).
+
+To rotate a key safely:
+1. Generate a **new** Gemini API key in Google AI Studio.
+2. Open **Account Settings → AI Provider & API Keys**, click **Replace Key**, and click **Save & Test Connection**.
+3. Revoke/delete the **old** key only after the new one shows **Connected**.
 
 ---
 
@@ -97,8 +111,8 @@ If you suspect a key was leaked or want to rotate keys on a schedule:
 
 | Problem | Likely Cause | Fix |
 | --- | --- | --- |
-| AI answers say `GEMINI_API_KEY is not configured` | Server key missing | Add `GEMINI_API_KEY` in your hosting Secrets panel and restart the server. Use **Local Search** in the meantime. |
-| AI returns `429` or rate-limit error | Quota hit | Wait briefly or switch to **Gemini 3.5 Flash-Lite** in Settings. |
+| AI answers say no Gemini API key is configured | Customer BYOK key missing | Open **Account Settings → AI Provider & API Keys**, enter your own Google Gemini API key, and click **Save & Test Connection**. Use **Local Search** in the meantime. |
+| AI returns `429` or quota exceeded | Your personal Gemini quota was hit | Wait briefly, check billing/quota in Google AI Studio, or switch to **Gemini 3.5 Flash-Lite** in Settings. |
 | Website import fails | Login-protected page, dynamic JS site, or private IP | Only public HTTP/HTTPS pages without login are supported. Private/localhost URLs are intentionally blocked. |
 | Scanned PDF says "Review" | Unclear text or missing value | Open the source in **Source Viewer → Correct**, verify against the original page, save, and reprocess. |
 | "Read-only" error when uploading | Your workspace role is `viewer` | Ask a workspace `owner` or `admin` to change your role to `editor` in **Settings**. |
@@ -109,8 +123,8 @@ If you suspect a key was leaked or want to rotate keys on a schedule:
 ## 9. Testing: Simulated vs. Live
 
 Running `npx tsx --test tests/knowlix.test.ts` cleanly separates:
-- **Unit & Simulated Tests:** Password hashing, HMAC tokens, magic-byte validation, SSRF IP blocking, prompt-injection framing, rate limiting, secret-redacting logs, extraction/chunking, Hindi & English hybrid retrieval, strict quote verification, workspace RBAC isolation, deletion purge, account export redaction, and account deletion.
-- **Live Integration Tests:** Live Gemini ping and live Supabase environment checks. These automatically report as **skipped** when API keys or database credentials are not set in the current environment.
+- **Unit & Simulated Tests:** Password hashing, HMAC tokens, magic-byte validation, SSRF IP blocking, prompt-injection framing, rate limiting, secret-redacting logs, AES-256-GCM encryption & cross-user AAD isolation, multi-customer BYOK separation & zero silent fallback, Gemini error classification, background job owner isolation, thread PDF export generation, extraction/chunking, Hindi & English hybrid retrieval, strict quote verification, workspace RBAC isolation, deletion purge, account export redaction, and account deletion.
+- **Live Integration Tests:** Live Gemini ping (only when `ENABLE_SERVER_GEMINI_DEMO=true` and `GEMINI_API_KEY` are set) and live Supabase environment detection. These automatically report as **skipped** when absent.
 
 ---
 

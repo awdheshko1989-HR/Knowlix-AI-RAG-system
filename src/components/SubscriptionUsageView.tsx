@@ -110,7 +110,7 @@ export const SubscriptionUsageView: React.FC<SubscriptionUsageViewProps> = ({
               onClick={onOpenSettings}
               className="glass-sub rounded-full px-6 py-2.5 text-[13.5px] font-semibold text-[#26334A] dark:text-[#EEF2FF] hover:bg-white/80 dark:hover:bg-white/15 cursor-pointer"
             >
-              Change AI Model
+              Manage API Key &amp; Model
             </button>
           </div>
         </div>
@@ -124,11 +124,11 @@ export const SubscriptionUsageView: React.FC<SubscriptionUsageViewProps> = ({
               Pay only for your own cloud usage
             </h3>
             <p className="text-[13.5px] leading-relaxed text-white/90">
-              Knowlix AI runs directly on your configured Gemini API key and Supabase database. No hidden platform subscriptions are charged here.
+              Knowlix AI runs strictly on your personal Gemini API key saved under <strong>Account Settings → AI Provider &amp; API Keys</strong>. Other users never consume your quota.
             </p>
           </div>
           <div className="rounded-2xl bg-white/20 backdrop-blur-md p-4 text-[12.5px] leading-relaxed text-white border border-white/30">
-            <strong>Tip:</strong> Switch to <em>Gemini 3.5 Flash-Lite</em> inside Account Settings for lower cost and faster everyday queries, or monitor spend alerts in your Google Cloud / AI Studio console.
+            <strong>Tip:</strong> Switch to <em>Gemini 3.5 Flash-Lite</em> inside Account Settings → AI Provider &amp; API Keys for lower cost and faster everyday queries, or monitor spend alerts in your Google Cloud / AI Studio console.
           </div>
         </div>
       </div>
