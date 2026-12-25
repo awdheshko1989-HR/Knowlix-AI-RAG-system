@@ -1,0 +1,8 @@
+{
+  "name": "Knowlix AI",
+  "description": "Multi-occupation knowledge assistant for international teams with private workspaces, scan-aware extraction, hybrid retrieval, verified citations, and structured report exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
